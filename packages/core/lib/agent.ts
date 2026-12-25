@@ -4,14 +4,18 @@ import { DEFAULT_REDACT_KEYS, isSensitiveKey, redactKeys } from "./redact";
 import { toJsonSchema, validateWithSchema } from "./jsonSchema";
 import { InMemoryAgentMemory, trimMessages } from "./agentMemory";
 import { forMemory, resolveAttachments } from "./attachment";
-import { normalizeMessages, serializeToolResult, toolResultMedia } from "./messages";
+import { handleUpload } from "./files";
+import { normalizeMessages, serializeToolResult, toolResultMedia, fetchRemoteFile } from "./messages";
 import { mcpToolsFor } from "./mcpClient";
 import { builtinToolsFor } from "./builtinTools";
 import { parsePartialJson } from "./partialJson";
 import { skillsBlock } from "./skills";
 import { trace } from "./tracing";
+import { startRunTelemetry } from "./telemetry";
 import {
     EMPTY_USAGE,
+    assertCapabilities,
+    resetResponsesState,
     resolveProvider,
 } from "./providers";
 import type {
@@ -21,7 +25,9 @@ import type {
 } from "./providers";
 import type { useRest } from "../database/rest";
 import type {
+    AgentArtifact,
     AgentCallOptions,
+    AgentCitation,
     AgentConfig,
     AgentGenerateResult,
     AgentInput,
@@ -34,12 +40,14 @@ import type {
     AgentMessage,
     AgentOptions,
     AgentPendingApproval,
+    AgentPendingQuestion,
     AgentRunState,
     AgentRunStore,
     AgentSkill,
     AgentTextPart,
     AgentThinkingBlock,
     AgentThread,
+    AgentTraceEvent,
     AgentProvider,
     AgentStreamChunk,
     AgentStreamObjectResult,
@@ -214,6 +222,19 @@ function toToolCall(raw: { id: string; name: string; argsText: string }): AgentT
 /** The tool the framework adds when `workingMemory` is declared. */
 const WORKING_MEMORY_TOOL = "updateWorkingMemory";
 
+/** The generated tool of F10 — asks the caller a question and pauses the run. */
+const ASK_USER_TOOL = "ask_user";
+
+/** The pending question a paused `ask_user` call carries (F10). */
+function questionOf(toolCall: AgentToolCall): AgentPendingQuestion {
+    const args = (toolCall.args ?? {}) as Record<string, any>;
+    return {
+        toolCallId: toolCall.id,
+        question: String(args.question ?? ""),
+        ...(Array.isArray(args.options) ? { options: args.options.map(String) } : {}),
+    };
+}
+
 /**
  * The system-prompt block of the working memory — what the model reads, and the
  * rule that keeps it up to date.
@@ -277,13 +298,39 @@ function addUsage(base: AgentUsage, next: Partial<AgentUsage>): AgentUsage {
     const inputTokens = base.inputTokens + (next.inputTokens ?? 0);
     const outputTokens = base.outputTokens + (next.outputTokens ?? 0);
     const cost = (base.cost ?? 0) + (next.cost ?? 0);
+    const hosted = mergeHosted(base.hosted, next.hosted);
     return {
         inputTokens,
         outputTokens,
         totalTokens: inputTokens + outputTokens,
         requests: base.requests + (next.requests ?? 0),
         ...(cost ? { cost } : {}),
+        ...(hosted ? { hosted } : {}),
     };
+}
+
+/** Merge the hosted-tool counters of two usage snapshots. */
+function mergeHosted(
+    base?: AgentUsage["hosted"],
+    next?: AgentUsage["hosted"],
+): AgentUsage["hosted"] | undefined {
+    if (!base && !next) return undefined;
+    const webSearch = (base?.webSearch ?? 0) + (next?.webSearch ?? 0);
+    const fileSearch = (base?.fileSearch ?? 0) + (next?.fileSearch ?? 0);
+    const codeExecution = (base?.codeExecution ?? 0) + (next?.codeExecution ?? 0);
+    const cost = (base?.cost ?? 0) + (next?.cost ?? 0);
+    return { webSearch, fileSearch, codeExecution, ...(cost ? { cost } : {}) };
+}
+
+/** One turn's hosted calls, priced — added to `usage.cost` so budgets see them. */
+function hostedCost(
+    calls: { webSearch?: number; fileSearch?: number; codeExecution?: number } | undefined,
+    pricing: AgentOptions["hostedPricing"] | undefined,
+): number {
+    if (!calls || !pricing) return 0;
+    return (calls.webSearch ?? 0) * (pricing.webSearch ?? 0)
+        + (calls.fileSearch ?? 0) * (pricing.fileSearch ?? 0)
+        + (calls.codeExecution ?? 0) * (pricing.codeExecution ?? 0);
 }
 
 function structuredSuffix(schema: any): string {
@@ -431,6 +478,30 @@ function messageText(message: AgentMessage | undefined): string {
 }
 
 /**
+ * Write back a **masked** text into a message (a guardrail that returned a
+ * rewritten value — F15). A string content is replaced; with parts, the text
+ * parts collapse into the first one (the media parts are kept as they are).
+ */
+function applyMessageText(message: AgentMessage, text: string): void {
+    const content = (message as any).content;
+    if (typeof content === "string") {
+        (message as any).content = text;
+        return;
+    }
+    if (!Array.isArray(content)) return;
+    let written = false;
+    const next: any[] = [];
+    for (const part of content) {
+        if (part?.type === "text") {
+            if (!written) { next.push({ ...part, text }); written = true; }
+            continue;
+        }
+        next.push(part);
+    }
+    (message as any).content = next;
+}
+
+/**
  * Run one side of the guardrails. A check that throws **blocks the run** with
  * `AGENT_GUARDRAIL_BLOCKED`, naming the guardrail and carrying its own code.
  */
@@ -439,10 +510,14 @@ async function runGuardrails(
     value: string,
     ctx: AgentGuardrailContext,
     kind: "prompt" | "answer",
-): Promise<void> {
+): Promise<string> {
+    let current = value;
     for (const guardrail of list ?? []) {
         try {
-            await guardrail.check(value, ctx);
+            // A guardrail may return a rewritten value (PII masking, F15) — the next
+            // guardrail and the run see it instead of the original
+            const next = await guardrail.check(current, ctx);
+            if (typeof next === "string") current = next;
         } catch (err: any) {
             throw new AppError(
                 `Guardrail '${guardrail.name}' blocked the ${kind}: ${err?.message ?? err}`,
@@ -450,6 +525,7 @@ async function runGuardrails(
             );
         }
     }
+    return current;
 }
 
 /**
@@ -470,7 +546,9 @@ async function guardToolResult(
 
     for (const guardrail of list) {
         try {
-            await guardrail.check(value, toolCtx);
+            // A masking guardrail returns the masked text (F15); it becomes the result
+            const next = await guardrail.check(value, toolCtx);
+            if (typeof next === "string" && next !== value) entry.result = next;
         } catch (err: any) {
             entry.error = `Guardrail '${guardrail.name}' blocked the tool result: ${err?.message ?? err}`;
             entry.errorCode = "AGENT_GUARDRAIL_BLOCKED";
@@ -681,6 +759,42 @@ type RunOptions = {
     /** The stored state a `resumeRun()` continues — its conversation and counters. */
     resumeState?: AgentRunState;
 };
+
+/**
+ * Artifact types a hosted tool may copy into a file collection, mapped to the
+ * extension used on disk. Everything else (HTML, SVG, scripts…) stays a bare
+ * reference: a provider must not be able to plant active content on our origin.
+ */
+const STORABLE_ARTIFACT_TYPES: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "application/pdf": "pdf",
+    "text/plain": "txt",
+    "text/csv": "csv",
+    "application/json": "json",
+    "application/zip": "zip",
+};
+
+/** A safe local name for a downloaded artifact — the extension follows the MIME type. */
+function artifactFilename(url: string, mimeType: string): string {
+    let stem = "";
+    try {
+        const last = new URL(url).pathname.split("/").pop() ?? "";
+        stem = decodeURIComponent(last)
+            .replace(/\.[^.]+$/, "")
+            .replace(/[^A-Za-z0-9_-]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+            .slice(0, 64);
+    } catch { /* an unparsable URL keeps the generic name */ }
+    return `${stem || "artifact"}.${STORABLE_ARTIFACT_TYPES[mimeType]}`;
+}
+
+/** The durable key of `previous_response_id` — one per (agent, resource, thread), encoded. */
+function responsesStateKey(agentId: string, resource: string | undefined, thread: string): string {
+    return `__responses__:${encodeURIComponent(agentId)}:${encodeURIComponent(resource ?? "")}:${encodeURIComponent(thread)}`;
+}
 
 class Agent {
     _isAgent_ = true;
@@ -1079,7 +1193,13 @@ class Agent {
 
     async clearMessages(thread: string, ctx?: { resource?: string; resourceId?: string }): Promise<void> {
         const resource = ctx?.resource ?? ctx?.resourceId;
-        await this.#config.memory?.clear(thread, this.#memoryCtx(resource));
+        const memoryCtx = this.#memoryCtx(resource);
+        await this.#config.memory?.clear(thread, memoryCtx);
+        // A stateful provider (`openai-responses`) must forget the server-side thread too
+        const agentId = this.#config.id ?? "agent";
+        resetResponsesState(`${encodeURIComponent(agentId)}:${encodeURIComponent(thread)}`);
+        const responsesKey = responsesStateKey(agentId, resource, thread);
+        try { await this.#config.memory?.clearState?.(responsesKey, memoryCtx); } catch { /* already gone */ }
     }
 
     /**
@@ -1235,6 +1355,8 @@ class Agent {
         const toolCalls = deferred<AgentToolCall[]>();
         const toolResults = deferred<AgentToolResultEntry[]>();
         const toolStats = deferred<AgentToolStats>();
+        const citations = deferred<AgentCitation[] | undefined>();
+        const artifacts = deferred<AgentArtifact[] | undefined>();
         const modelUsed = deferred<string | undefined>();
         const budgetHit = deferred<{ limit: "tokens" | "cost" | "duration"; value: number } | undefined>();
         const steps = deferred<AgentStep[]>();
@@ -1242,7 +1364,7 @@ class Agent {
         const finishReason = deferred<string>();
         const messages = deferred<AgentMessage[]>();
 
-        const deferreds = [text, reasoning, object, toolCalls, toolResults, toolStats, modelUsed, budgetHit, steps, usage, finishReason, messages];
+        const deferreds = [text, reasoning, object, toolCalls, toolResults, toolStats, citations, artifacts, modelUsed, budgetHit, steps, usage, finishReason, messages];
 
         // The caller may only consume `textStream` — a rejected promise nobody
         // awaits must not become an unhandled rejection.
@@ -1259,6 +1381,8 @@ class Agent {
                 toolCalls.resolve(result.toolCalls);
                 toolResults.resolve(result.toolResults);
                 toolStats.resolve(result.toolStats);
+                citations.resolve(result.citations);
+                artifacts.resolve(result.artifacts);
                 modelUsed.resolve(result.model);
                 budgetHit.resolve(result.budget);
                 steps.resolve(result.steps);
@@ -1285,6 +1409,8 @@ class Agent {
             toolCalls: toolCalls.promise,
             toolResults: toolResults.promise,
             toolStats: toolStats.promise,
+            citations: citations.promise,
+            artifacts: artifacts.promise,
             model: modelUsed.promise,
             budget: budgetHit.promise,
             steps: steps.promise,
@@ -1436,12 +1562,22 @@ class Agent {
         toolCalls: AgentToolCall[];
         finishReason: string;
         usage: AgentUsage;
+        providerItems?: any[];
+        citations?: AgentCitation[];
+        artifacts?: AgentArtifact[];
+        hosted?: { webSearch?: number; fileSearch?: number; codeExecution?: number };
+        responseState?: { responseId: string; sentCount: number };
     }> {
         const response = await adapter.chat(request);
         return {
             text: response.text,
             ...(response.reasoning ? { reasoning: response.reasoning } : {}),
             ...(response.thinking?.length ? { thinking: response.thinking } : {}),
+            ...(response.providerItems?.length ? { providerItems: response.providerItems } : {}),
+            ...(response.citations?.length ? { citations: response.citations } : {}),
+            ...(response.artifacts?.length ? { artifacts: response.artifacts } : {}),
+            ...(response.hosted ? { hosted: response.hosted } : {}),
+            ...(response.responseState ? { responseState: response.responseState } : {}),
             toolCalls: response.toolCalls.map(toToolCall),
             finishReason: response.finishReason,
             usage: response.usage,
@@ -1456,6 +1592,11 @@ class Agent {
         toolCalls: AgentToolCall[];
         finishReason: string;
         usage: AgentUsage;
+        providerItems?: any[];
+        citations?: AgentCitation[];
+        artifacts?: AgentArtifact[];
+        hosted?: { webSearch?: number; fileSearch?: number; codeExecution?: number };
+        responseState?: { responseId: string; sentCount: number };
     }> {
         const partial = new Map<number, { id?: string; name?: string; argsText?: string }>();
         let text = "";
@@ -1463,6 +1604,11 @@ class Agent {
         let thinking: AgentThinkingBlock[] | undefined;
         let finishReason = "stop";
         let usage: Partial<AgentUsage> = {};
+        let providerItems: any[] = [];
+        const citations: AgentCitation[] = [];
+        const artifacts: AgentArtifact[] = [];
+        let hosted: { webSearch?: number; fileSearch?: number; codeExecution?: number } | undefined;
+        let responseState: { responseId: string; sentCount: number } | undefined;
 
         for await (const event of adapter.chatStream(request)) {
             switch (event.type) {
@@ -1483,8 +1629,38 @@ class Agent {
                     if (event.name) current.name = event.name;
                     if (event.argsText) current.argsText = (current.argsText ?? "") + event.argsText;
                     partial.set(event.index, current);
+                    // F16 — the call is visible while its arguments are written, so a UI
+                    // can show the tool and the JSON building up instead of discovering it
+                    // once the whole step is over. `argsText` carries the partial JSON.
+                    emit({
+                        type: "tool_call",
+                        toolCall: toToolCall({
+                            id: current.id ?? `call_${event.index}`,
+                            name: current.name ?? "unknown",
+                            argsText: current.argsText ?? "{}",
+                        }),
+                    });
                     break;
                 }
+                case "citation":
+                    citations.push(event.citation);
+                    break;
+                case "artifact":
+                    artifacts.push(event.artifact);
+                    break;
+                case "provider_items":
+                    providerItems = [...providerItems, ...event.items];
+                    break;
+                case "hosted":
+                    hosted = {
+                        webSearch: (hosted?.webSearch ?? 0) + (event.hosted.webSearch ?? 0),
+                        fileSearch: (hosted?.fileSearch ?? 0) + (event.hosted.fileSearch ?? 0),
+                        codeExecution: (hosted?.codeExecution ?? 0) + (event.hosted.codeExecution ?? 0),
+                    };
+                    break;
+                case "response_state":
+                    responseState = event.state;
+                    break;
                 case "usage":
                     usage = {
                         inputTokens: event.usage.inputTokens ?? usage.inputTokens,
@@ -1509,6 +1685,11 @@ class Agent {
             text,
             ...(reasoning ? { reasoning } : {}),
             ...(thinking?.length ? { thinking } : {}),
+            ...(providerItems.length ? { providerItems } : {}),
+            ...(citations.length ? { citations } : {}),
+            ...(artifacts.length ? { artifacts } : {}),
+            ...(hosted ? { hosted } : {}),
+            ...(responseState ? { responseState } : {}),
             toolCalls,
             finishReason,
             usage: {
@@ -1691,6 +1872,27 @@ class Agent {
         const replay = carried ?? (window && window > 0 ? trimMessages(history, window) : history);
 
         const memoryCtx = this.#memoryCtx(resource, thread);
+
+        // A stateful provider (`openai-responses` + `store`) keeps only an id; the
+        // durable half lives in the tenant memory, so a restart or another process
+        // resumes the conversation instead of replaying the whole input.
+        const responsesKey = thread
+            ? responsesStateKey(this.#config.id ?? "agent", resource, thread)
+            : undefined;
+        const statefulResponses = provider.options?.store === true
+            && !!responsesKey
+            && typeof this.#config.memory?.getState === "function";
+        let responsesState: { responseId: string; sentCount: number } | undefined;
+        if (statefulResponses) {
+            const stored = await this.#config.memory!.getState!(responsesKey!, memoryCtx);
+            const value: any = stored?.value;
+            if (value && typeof value.responseId === "string") {
+                responsesState = {
+                    responseId: value.responseId,
+                    sentCount: Number.isFinite(Number(value.sentCount)) ? Number(value.sentCount) : 0,
+                };
+            }
+        }
         let messages: AgentMessage[] = [...replay, ...additions];
 
         if (!carried) {
@@ -1704,15 +1906,38 @@ class Agent {
             if (contextTokens && contextTokens > 0) messages = trimToTokens(messages, contextTokens);
         }
 
-        // Input guardrails — the caller's prompt, before any model call
+        // Input guardrails — **every turn the caller supplied for this run**, before any
+        // model call. Scanning only the last `user` turn let a caller hide an injection
+        // in an earlier turn or in an injected `system` / `developer` message (both are
+        // accepted on the wire and reach the model). The stored history is not re-scanned:
+        // it was checked when it arrived.
         const guardrailCtx: AgentGuardrailContext = { agent: this, tenant: this._tenant_, thread, resource, signal };
-        const lastUser = [...messages].reverse().find((message) => message.role === "user");
-        await runGuardrails(inputGuardrails, messageText(lastUser), guardrailCtx, "prompt");
+        const callerTurns: AgentMessage[] = carried ? [] : (resuming ?? additions);
+        const guardedTurns: AgentMessage[] = callerTurns.length
+            ? callerTurns
+            : [...messages].reverse().filter((message) => message.role === "user").slice(0, 1);
+        for (const turn of guardedTurns) {
+            const original = messageText(turn);
+            const scanned = await runGuardrails(inputGuardrails, original, guardrailCtx, "prompt");
+            if (scanned !== original) applyMessageText(turn, scanned); // PII mask (F15)
+        }
 
-        // Tracing — the caller's hook (the call's wins over the declaration's). It
-        // sees plain events; turning them into spans is its job, not the run's.
+        // Tracing — the caller's hook (the call's wins over the declaration's), plus
+        // the global OTLP exporter when `server.telemetry.endpoint` is set. Both see
+        // plain events; turning them into spans is the exporter's job, not the run's.
         const traceHook = call.onTrace ?? this.#config.onTrace;
-        trace(traceHook, {
+        const telemetry = startRunTelemetry({
+            agentId: this.#config.id,
+            runId: call.runId,
+            thread,
+            resource,
+            tenant: this._tenant_,
+        });
+        const traceEvent = (event: AgentTraceEvent): void => {
+            if (telemetry) telemetry(event);
+            trace(traceHook, event);
+        };
+        traceEvent({
             type: "run.start",
             at: Date.now(),
             ...(this.#config.id ? { agentId: this.#config.id } : {}),
@@ -1746,6 +1971,8 @@ class Agent {
         const steps: AgentStep[] = [];
         const allToolCalls: AgentToolCall[] = [];
         const allToolResults: AgentToolResultEntry[] = [];
+        const allCitations: AgentCitation[] = [];
+        const allArtifacts: AgentArtifact[] = [];
         // A resumed segment carries what the run already spent — a budget sees the
         // whole run, not just the part after the restart
         const toolStats: AgentToolStats = resumeState
@@ -1785,7 +2012,7 @@ class Agent {
         const endRun = (reason: string, error?: unknown): void => {
             usage = addUsage(usage, delegatedUsage);
             mergeToolStats(toolStats, delegatedToolStats);
-            trace(traceHook, {
+            traceEvent({
                 type: "run.end",
                 at: Date.now(),
                 finishReason: reason,
@@ -1800,22 +2027,24 @@ class Agent {
 
         // One tool call, traced — the start before it runs, the end after, whichever
         // path executes it (sequential, parallel, or a resumed step)
-        const runTool = async (toolCall: AgentToolCall, step: number): Promise<AgentToolResultEntry> => {
+        const runTool = async (toolCall: AgentToolCall, step: number, argsModified = false): Promise<AgentToolResultEntry> => {
             const toolStartedAt = Date.now();
-            trace(traceHook, {
+            traceEvent({
                 type: "tool.start",
                 at: toolStartedAt,
                 step,
                 tool: toolCall.name,
                 toolCallId: toolCall.id,
+                ...(argsModified ? { argsModified: true } : {}),
             });
             let result: AgentToolResultEntry | undefined;
             try {
                 result = await this.#executeTool(toolCall, tools, step, signal, toolTimeout);
+                if (argsModified) result.argsModified = true;
                 return result;
             } finally {
                 const endedAt = Date.now();
-                trace(traceHook, {
+                traceEvent({
                     type: "tool.end",
                     at: endedAt,
                     step,
@@ -1838,6 +2067,37 @@ class Agent {
             tools.set(WORKING_MEMORY_TOOL, await this.#workingMemoryTool(stateKey, memoryCtx));
         }
 
+        // F10 — the generated `ask_user` tool: the model asks a clarifying question,
+        // the run pauses (no answer is invented for it), the caller resumes with it.
+        const askUser = call.askUser ?? this.#config.askUser;
+        const askUserTool = askUser
+            ? (typeof askUser === "object" && askUser.toolName ? askUser.toolName : ASK_USER_TOOL)
+            : null;
+        if (askUser && !narrowed && askUserTool && !tools.has(askUserTool)) {
+            tools.set(askUserTool, {
+                id: askUserTool,
+                description: (typeof askUser === "object" && askUser.description) ||
+                    "Ask the user a clarifying question and wait for the answer. Use it when a detail is missing and the answer changes what you do.",
+                readOnly: true,
+                inputSchema: {
+                    type: "object",
+                    properties: {
+                        question: { type: "string", description: "The question to ask the user." },
+                        options: {
+                            type: "array",
+                            items: { type: "string" },
+                            description: "Optional suggested answers to choose from.",
+                        },
+                    },
+                    required: ["question"],
+                },
+                // Never called: the run intercepts the call and pauses on it
+                execute: async () => {
+                    throw new Error("ask_user is resolved by the run itself");
+                },
+            });
+        }
+
         const specs = await this.#toolSpecs(tools);
         const offeredIds = [...tools.keys()];
 
@@ -1845,21 +2105,51 @@ class Agent {
         // caller's decisions, and the loop then continues from the completed step —
         // the model is never asked again for the step it already produced
         const pending: AgentPendingApproval[] = [];
+        const pendingQuestions: AgentPendingQuestion[] = [];
         if (resuming) {
             for (const toolCall of unansweredToolCalls(messages)) {
                 const tool = tools.get(toolCall.name);
                 const decision = call.resume!.decisions?.[toolCall.id];
+
+                // F10 — the answer to an `ask_user` call becomes its tool result
+                if (askUserTool && toolCall.name === askUserTool) {
+                    const answer = call.resume!.answers?.[toolCall.id];
+                    if (answer === undefined) {
+                        pendingQuestions.push(questionOf(toolCall));
+                        continue;
+                    }
+                    const result: AgentToolResultEntry = {
+                        id: toolCall.id, name: toolCall.name, args: toolCall.args,
+                        result: { answer },
+                        durationMs: 0,
+                    };
+                    const turn = toolTurnFor(result);
+                    messages.push(turn);
+                    additions.push({ ...turn });
+                    allToolCalls.push(toolCall);
+                    allToolResults.push(result);
+                    emit?.({ type: "tool_result", toolResult: result });
+                    continue;
+                }
+
                 // Undecided: the run pauses again, and nothing runs
                 if (tool?.approval && decision === undefined) {
                     pending.push({ toolCallId: toolCall.id, name: toolCall.name, args: toolCall.args });
                     continue;
                 }
-                const result: AgentToolResultEntry = decision === false
+                // F11 — a decision may carry replacement arguments
+                const decided = typeof decision === "object" && decision !== null ? decision : { allow: decision };
+                const allowed = decided.allow !== false;
+                const modified = decided.args;
+                const effective: AgentToolCall = modified !== undefined
+                    ? { ...toolCall, args: modified, argsText: JSON.stringify(modified) }
+                    : toolCall;
+                const result: AgentToolResultEntry = !allowed
                     ? { id: toolCall.id, name: toolCall.name, args: toolCall.args, durationMs: 0, error: "Refused by the caller" }
-                    : await runTool(toolCall, 0);
+                    : await runTool(effective, 0, modified !== undefined);
                 // Checked before it enters the conversation — a blocked result is an
                 // error the model reads, and the run goes on
-                if (decision !== false) await guardToolResult(result, toolGuardrails, guardrailCtx);
+                if (allowed) await guardToolResult(result, toolGuardrails, guardrailCtx);
                 const turn = toolTurnFor(result);
                 messages.push(turn);
                 additions.push({ ...turn });
@@ -1880,6 +2170,7 @@ class Agent {
             let lastError: any;
             for (const candidate of chain) {
                 const adapter = resolveProvider(candidate);
+                assertCapabilities(adapter.protocol, provider.capabilities);
                 try {
                     const turn = streaming && guardedEmit
                         ? await this.#chatStream(adapter, request, guardedEmit)
@@ -1889,7 +2180,7 @@ class Agent {
                         turn.usage = { ...turn.usage, cost: costOf(turn.usage, candidate.pricing) };
                     }
                     const endedAt = Date.now();
-                    trace(traceHook, {
+                    traceEvent({
                         type: "model.end",
                         at: endedAt,
                         step,
@@ -1913,8 +2204,8 @@ class Agent {
             // Nothing to ask the model while a decision is pending. A resumed run
             // starts at the **next** step: the completed ones are never replayed through
             // the model, they are simply already in the conversation.
-            for (let step = resumeState?.step ?? 0; !pending.length && step < maxSteps; step++) {
-                trace(traceHook, { type: "step.start", at: Date.now(), step });
+            for (let step = resumeState?.step ?? 0; !pending.length && !pendingQuestions.length && step < maxSteps; step++) {
+                traceEvent({ type: "step.start", at: Date.now(), step });
                 if (signal.aborted) {
                     finishReason = "aborted";
                     break;
@@ -1935,6 +2226,9 @@ class Agent {
                     thinking,
                     signal,
                     json: !!schema,
+                    strict: provider.options?.strict === true,
+                    ...(thread ? { stateKey: `${encodeURIComponent(this.#config.id ?? "agent")}:${encodeURIComponent(thread)}` } : {}),
+                    ...(responsesState ? { responsesState } : {}),
                     // What the provider can really enforce: `json_schema` on
                     // OpenAI-compatible gateways, a forced tool on Anthropic
                     ...(jsonSchema
@@ -1945,6 +2239,35 @@ class Agent {
                 const turn = await chat(request, step);
 
                 usage = addUsage(usage, turn.usage);
+
+                // Persist the Responses state (durable half) and price the hosted calls
+                if (turn.responseState && responsesKey && typeof this.#config.memory?.setState === "function") {
+                    responsesState = turn.responseState;
+                    try {
+                        await this.#config.memory.setState(
+                            responsesKey,
+                            { value: turn.responseState, updatedAt: new Date() },
+                            memoryCtx,
+                        );
+                    } catch (err: any) {
+                        console.error(`The Responses state of thread '${thread}' was not saved: ${err?.message ?? err}`);
+                    }
+                }
+                if (turn.hosted) {
+                    const cost = hostedCost(turn.hosted, provider.options?.hostedPricing);
+                    usage = addUsage(usage, {
+                        inputTokens: 0,
+                        outputTokens: 0,
+                        requests: 0,
+                        ...(cost ? { cost } : {}),
+                        hosted: {
+                            webSearch: turn.hosted.webSearch ?? 0,
+                            fileSearch: turn.hosted.fileSearch ?? 0,
+                            codeExecution: turn.hosted.codeExecution ?? 0,
+                            ...(cost ? { cost } : {}),
+                        },
+                    });
+                }
                 text = turn.text;
                 if (turn.reasoning) reasoning = [reasoning, turn.reasoning].filter(Boolean).join("\n\n");
 
@@ -1966,10 +2289,15 @@ class Agent {
                     content: turn.text || null,
                     ...(turn.toolCalls.length ? { toolCalls: turn.toolCalls } : {}),
                     ...(turn.thinking?.length ? { thinking: turn.thinking } : {}),
+                    ...(turn.providerItems?.length ? { providerItems: turn.providerItems } : {}),
                 };
                 messages.push(assistantTurn);
                 additions.push({ ...assistantTurn });
                 allToolCalls.push(...turn.toolCalls);
+                if (turn.citations?.length) allCitations.push(...turn.citations);
+                if (turn.artifacts?.length) {
+                    allArtifacts.push(...await this.#storeArtifacts(turn.artifacts, provider));
+                }
 
                 // The token/cost budget is checked **after** the assistant turn is in
                 // the conversation: the paid answer is kept, and the calls it asked for
@@ -2010,6 +2338,16 @@ class Agent {
                     steps.push(current);
                     await call.onStepFinish?.(current);
                     await saveCheckpoint(step + 1);
+                    break;
+                }
+
+                // F10 — an `ask_user` call stops the run the same way an approval does:
+                // nothing runs, the question is handed to the caller (`pendingQuestions`)
+                const asking = askUserTool
+                    ? turn.toolCalls.filter((toolCall) => toolCall.name === askUserTool)
+                    : [];
+                if (asking.length) {
+                    pendingQuestions.push(...asking.map(questionOf));
                     break;
                 }
 
@@ -2085,11 +2423,13 @@ class Agent {
 
         // A run that paused for a decision has no answer to validate
         if (pending.length) finishReason = "approval_required";
+        // F10 — an unanswered question pauses the run the same way an approval does
+        if (pendingQuestions.length) finishReason = "question_required";
 
         // Structured output — one repair turn, then give up with a stable code.
         let object: T | undefined;
         try {
-            if (schema && !pending.length) {
+            if (schema && !pending.length && !pendingQuestions.length) {
                 const attempt = extractJson(text);
                 let candidate: any = attempt.value;
                 let failure = attempt.error;
@@ -2111,6 +2451,8 @@ class Agent {
                         temperature: 0,
                         signal,
                         json: true,
+                        strict: provider.options?.strict === true,
+                        ...(thread ? { stateKey: `${encodeURIComponent(this.#config.id ?? "agent")}:${encodeURIComponent(thread)}` } : {}),
                         ...(jsonSchema ? { jsonSchema: { name: schemaName, schema: jsonSchema } } : {}),
                     }, Math.max(0, steps.length - 1));
 
@@ -2139,8 +2481,9 @@ class Agent {
             }
 
             // Output guardrails — the answer is checked **before** it is stored or
-            // returned: a blocked answer is not persisted, and the caller gets the reason
-            await runGuardrails(outputGuardrails, text, guardrailCtx, "answer");
+            // returned: a blocked answer is not persisted, and the caller gets the reason.
+            // A masking guardrail (F15) replaces the text with its masked version.
+            text = await runGuardrails(outputGuardrails, text, guardrailCtx, "answer");
         } catch (err) {
             endRun("error", err);
             throw err;
@@ -2149,7 +2492,7 @@ class Agent {
         // A paused run stores **nothing**: the caller resumes with the conversation it
         // was handed back, and an assistant turn with unanswered calls would poison the
         // thread for the protocol
-        if (thread && this.#config.memory && !call.memory?.readOnly && !pending.length) {
+        if (thread && this.#config.memory && !call.memory?.readOnly && !pending.length && !pendingQuestions.length) {
             try {
                 await this.#persist(thread, [...history, ...additions], memoryCtx);
             } catch (err: any) {
@@ -2160,7 +2503,7 @@ class Agent {
         // A run that came back with an answer has nothing to resume: its state is
         // cleared. A paused or aborted run keeps it — that is what the next call
         // continues from. Best-effort: a store that fails is logged, never fatal.
-        if (checkpointing && !pending.length && finishReason !== "aborted" && finishReason !== "error") {
+        if (checkpointing && !pending.length && !pendingQuestions.length && finishReason !== "aborted" && finishReason !== "error") {
             try {
                 await checkpointStore!.clear(runId!);
             } catch (err: any) {
@@ -2179,6 +2522,8 @@ class Agent {
             ...(budget ? { budget } : {}),
             ...(object !== undefined ? { object } : {}),
             ...(reasoning ? { reasoning } : {}),
+            ...(allCitations.length ? { citations: allCitations } : {}),
+            ...(allArtifacts.length ? { artifacts: allArtifacts } : {}),
             toolCalls: allToolCalls,
             toolResults: allToolResults,
             toolStats,
@@ -2187,7 +2532,108 @@ class Agent {
             finishReason,
             messages: [...history, ...additions],
             ...(pending.length ? { pendingApprovals: pending } : {}),
+            ...(pendingQuestions.length ? { pendingQuestions } : {}),
         };
+    }
+
+    /**
+     * Copy hosted-code artifacts into a **file collection** when the capability names
+     * one. Only an artifact with a downloadable `url` can be copied; a bare provider
+     * `fileId` stays a reference (the provider's API owns the bytes).
+     *
+     * A provider response is untrusted input: the URL is checked against SSRF (public
+     * HTTPS only by default, redirects re-validated), the MIME type against an
+     * allowlist of inert types, and the body against `maxBytes` while streaming.
+     * Anything that fails stays a bare reference.
+     */
+    async #storeArtifacts(artifacts: AgentArtifact[], provider: AgentProvider): Promise<AgentArtifact[]> {
+        const capability = provider.capabilities?.codeExecution;
+        const collection = typeof capability === "object" ? capability.collection : undefined;
+        if (!collection || !this._tenant_) return artifacts;
+
+        const maxBytes = (typeof capability === "object" ? capability.maxBytes : undefined) ?? 20 * 1024 * 1024;
+        const allowPrivateUrl = typeof capability === "object" && capability.allowPrivateUrl === true;
+        const out: AgentArtifact[] = [];
+
+        for (const artifact of artifacts) {
+            if (!artifact.url) {
+                out.push(artifact);
+                continue;
+            }
+            const mimeType = (artifact.mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+            if (!STORABLE_ARTIFACT_TYPES[mimeType]) {
+                logger.warn(`The hosted artifact was kept as a reference: '${mimeType || "unknown"}' is not a storable type`);
+                out.push(artifact);
+                continue;
+            }
+            try {
+                const bytes = await this.#downloadArtifact(artifact.url, maxBytes, allowPrivateUrl);
+                const saved = await handleUpload({
+                    collection,
+                    tenant_id: this._tenant_,
+                    file: new File([bytes], artifactFilename(artifact.url, mimeType), { type: mimeType }),
+                });
+                out.push({
+                    ...artifact,
+                    stored: { id: saved._id, filename: saved._file.filename, url: saved._file.url },
+                });
+            } catch (err: any) {
+                logger.warn(`The hosted artifact was not stored: ${err?.message ?? err}`);
+                out.push(artifact);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Download one artifact body. By default only a public **HTTPS** URL is
+     * reachable and each redirect is re-validated (`fetchRemoteFile`); the
+     * `allowPrivateUrl` opt-in keeps plain `http(s)` for a local provider. The body
+     * is read as a stream so an oversized response is cut instead of buffered.
+     */
+    async #downloadArtifact(url: string, maxBytes: number, allowPrivateUrl: boolean): Promise<Uint8Array> {
+        const tooLarge = () => new Error(`artifact too large (limit ${maxBytes} bytes)`);
+
+        let response: Response;
+        if (allowPrivateUrl) {
+            const parsed = new URL(url);
+            if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+                throw new Error("artifact URL must use http(s)");
+            }
+            response = await fetch(parsed, { redirect: "follow", signal: AbortSignal.timeout(15_000) });
+        } else {
+            response = await fetchRemoteFile(url);
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const declared = Number(response.headers.get("content-length") ?? "0");
+        if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
+        if (!response.body) {
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            if (bytes.length > maxBytes) throw tooLarge();
+            return bytes;
+        }
+
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                await reader.cancel().catch(() => {});
+                throw tooLarge();
+            }
+            chunks.push(value);
+        }
+        const bytes = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+            bytes.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return bytes;
     }
 
     /**

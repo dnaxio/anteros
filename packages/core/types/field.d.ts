@@ -1,4 +1,3 @@
-import type { Type } from "arktype";
 import type { GenerateRandomOptions } from "../utils/func";
 import type Joi from "joi";
 export type FieldType = "boolean"

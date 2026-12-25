@@ -89,8 +89,8 @@ describe("DB query cache (useCache)", () => {
         const r3: any = await rest.find("orders", params, { useCache: true });
         expect(r3[0]!.author.name).toBe("New"); // refetched
 
-        await rest.db.collection("orders").deleteMany({ _id: order._id });
-        await rest.db.collection("clients").deleteMany({ _id: client._id });
+        await rest.db.collection("orders").deleteMany({ _id: order._id } as any);
+        await rest.db.collection("clients").deleteMany({ _id: client._id } as any);
     });
 
     it("collection cache.ttl default applies without the option", async () => {
@@ -153,7 +153,7 @@ describe("DB query cache (useCache)", () => {
         expect(r1[0]!.count).toBe(1);
 
         // update with a NATIVE ObjectId (not a string) — String(id) normalization must match the index
-        await rest.updateOne("items", new ObjectId(a._id), { $set: { count: 77 } });
+        await rest.updateOne("items", new ObjectId(a._id) as any, { $set: { count: 77 } });
         const r2: any = await rest.find("items", params, { useCache: true });
         expect(r2[0]!.count).toBe(77); // invalidated + refetch
 
@@ -168,7 +168,7 @@ describe("DB query cache (useCache)", () => {
         const b = await rest.insertOne("items", { title: marker, count: 2 });
         const c = await rest.insertOne("items", { title: marker, count: 3 });
 
-        const params = { $match: { title: marker }, $sort: { count: 1 } }; // guaranteed order: a(1), b(2), c(3)
+        const params = { $match: { title: marker }, $sort: { count: 1 as const } }; // guaranteed order: a(1), b(2), c(3)
         await rest.find("items", params, { useCache: true }); // cache populated (3 docs)
 
         // the 3rd id (c) is NOT tagged (maxTags: 2) → no targeted invalidation

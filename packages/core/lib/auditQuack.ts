@@ -2,6 +2,7 @@ import { cfg } from "../server/config";
 import type { Tenant } from "../types/tenant";
 import { parseDuration } from "../utils/func";
 import { resolveAuditRetention } from "../database/audit";
+import { closeQuackPools, withQuackClient } from "./quackPool";
 
 /**
  * Append-only **DuckDB mirror** of the audit trail — a `@anteros/duckdb` table fed
@@ -61,6 +62,11 @@ type Sink = {
     retention: Retention | null;
     inflight: Set<Promise<void>>;
 };
+
+/** A Quack endpoint is a shared server — its clients come from the shared pool. */
+function isQuackUrl(url: string): boolean {
+    return /^quack:/i.test(url);
+}
 
 type DuckdbModule = typeof import("@anteros/duckdb");
 
@@ -132,24 +138,34 @@ function getSink(key: string, options: Resolved): Sink {
     return sink;
 }
 
-/** Open the instance once, eagerly: a bad url/path must fail in the log, not on entry 42. */
+/**
+ * Run `work` on the sink's DuckDB client: the dedicated instance of a local file, or
+ * a client borrowed from the **shared** pool of a Quack endpoint — one bounded set
+ * of sessions for every tenant and every mirror pointed at the same server.
+ */
+async function withSink<T>(sink: Sink, work: (db: any) => Promise<T>): Promise<T> {
+    if (isQuackUrl(sink.options.url)) {
+        return withQuackClient(sink.options.url, sink.options.token, work);
+    }
+    return work(await openSink(sink));
+}
+
+/** Open the local instance once, eagerly: a bad path must fail in the log, not on entry 42. */
 function openSink(sink: Sink): Promise<any> {
     if (sink.db) return Promise.resolve(sink.db);
     if (sink.opening) return sink.opening;
 
     sink.opening = (async () => {
         duckdb ??= await import("@anteros/duckdb");
-        const { url, token, maxQueuedBatches, onError } = sink.options;
-        const remote = /^quack:/i.test(url);
+        const { url, maxQueuedBatches, onError } = sink.options;
 
         const db = new duckdb.DuckdbQuackInstance({
-            // A local path opens its own database; a quack: url attaches the server.
-            ...(remote ? { url, ...(token ? { token } : {}) } : { dbPath: url }),
+            dbPath: url,
             ...(maxQueuedBatches !== undefined ? { maxQueuedBatches } : {}),
             onError,
         });
 
-        await db.exec("SELECT 1"); // materialise the connection (and the attach)
+        await db.exec("SELECT 1"); // materialise the connection
 
         sink.db = db;
         return db;
@@ -167,14 +183,63 @@ function openSink(sink: Sink): Promise<any> {
  * job declared before the first write would run its `DELETE` on a missing table.
  */
 function ensureRetention(sink: Sink): void {
-    if (sink.retention || !sink.db) return;
+    if (sink.retention) return;
     const { table, ttl, purgeEvery, onError } = sink.options;
     if (!ttl) return;
+
+    if (isQuackUrl(sink.options.url)) {
+        // The client is borrowed per call and goes back to the pool: the timer lives
+        // here and asks for a client on each run — `db.retention()` would pin one
+        // session to the timer and leave it out of the pool.
+        try {
+            sink.retention = poolRetention(sink);
+        } catch (error: any) {
+            onError(error instanceof Error ? error : new Error(String(error)));
+        }
+        return;
+    }
+
+    if (!sink.db) return;
     try {
         sink.retention = sink.db.retention({ table, column: "ts", ttl, every: purgeEvery, runOnStart: true, onError });
     } catch (error: any) {
         onError(error instanceof Error ? error : new Error(String(error)));
     }
+}
+
+/** The scheduled purge of a pooled mirror — runs now, then every `purgeEvery`. */
+function poolRetention(sink: Sink): Retention {
+    const { table, ttl, purgeEvery, onError } = sink.options;
+    const everyMs = Math.max(1_000, parseDuration(purgeEvery) ?? 3_600_000);
+    let stopped = false;
+    let inFlight = false;
+
+    const run = async (): Promise<void> => {
+        if (stopped || inFlight || !ttl) return;
+        inFlight = true;
+        try {
+            await withSink(sink, (db) => db.purge({ table, column: "ts", ttl }));
+        } catch (error: any) {
+            onError(error instanceof Error ? error : new Error(String(error)));
+        } finally {
+            inFlight = false;
+        }
+    };
+
+    // Deferred: this is armed while the write holds a client — running now would
+    // borrow a second one from a pool that may be of size 1.
+    const first = setTimeout(() => { void run(); }, 0);
+    first.unref?.();
+    const timer = setInterval(() => { void run(); }, everyMs);
+    timer.unref?.();
+
+    return {
+        stop: () => {
+            stopped = true;
+            clearTimeout(first);
+            clearInterval(timer);
+        },
+    };
 }
 
 /**
@@ -206,17 +271,15 @@ function writeAuditQuack(
         data: entry,
     }));
 
-    const task = openSink(sink)
-        .then(async (db) => {
-            await db.ingest({ table: sink.options.table, rows });
-            // The table exists from here on — safe to arm the purge
-            ensureRetention(sink);
-            // `ingest()` only queues: wait for the engine when this is the only copy
-            if (options?.flush) await db.flush();
-        })
-        .catch((error) => {
-            sink.options.onError(error instanceof Error ? error : new Error(String(error)));
-        });
+    const task = withSink(sink, async (db) => {
+        await db.ingest({ table: sink.options.table, rows });
+        // The table exists from here on — safe to arm the purge
+        ensureRetention(sink);
+        // `ingest()` only queues: wait for the engine when this is the only copy
+        if (options?.flush) await db.flush();
+    }).catch((error) => {
+        sink.options.onError(error instanceof Error ? error : new Error(String(error)));
+    });
 
     sink.inflight.add(task);
     const done = () => sink.inflight.delete(task);
@@ -244,6 +307,8 @@ async function stopAuditQuack(): Promise<void> {
         }
         sink.opening = null;
     }
+    // The pooled clients belong to the shared pool, not to a sink: close them here.
+    await closeQuackPools();
 }
 
 export { resolveAuditQuack, writeAuditQuack, stopAuditQuack };

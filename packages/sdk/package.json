@@ -6,8 +6,11 @@
   "description": "Anteros SDK",
   "type": "module",
   "private": false,
+  "publishConfig": {
+    "access": "public"
+  },
   "devDependencies": {
-    "@types/bun": "latest",
+    "@types/bun": "^1.5.0",
     "@socket.io/bun-engine": "^0.1.1",
     "socket.io": "^4.8.3"
   },

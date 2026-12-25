@@ -1202,6 +1202,14 @@ describe("@anteros/duckdb — Quack remote", () => {
         const inlined = await db.exec("SELECT $1 AS v, length('$1') AS untouched", ["a'b"]);
         expect(inlined.rows).toEqual([{ v: "a'b", untouched: "2" }]);
 
+        // `E'…'` is an escape string: `\'` does not end it, so the `$1` inside stays.
+        const escaped = await db.exec(`SELECT E'it\\'s $1' AS s`, ["X"]);
+        expect(escaped.rows).toEqual([{ s: "it's $1" }]);
+
+        // Block comments nest in DuckDB: the `$1` inside the outer one is not a placeholder.
+        const commented = await db.exec("SELECT 1 /* outer /* inner */ still comment $1 */ + 2 AS n", [5]);
+        expect(commented.rows).toEqual([{ n: 3 }]);
+
         await db.createTable("inline_probe", [{ name: "v", type: "string" }]);
         await db.exec("INSERT INTO inline_probe VALUES ($1)", ["l'apostrophe"]);
         const seen = await serverDb.exec("SELECT v FROM inline_probe");
@@ -2359,6 +2367,97 @@ describe("streaming", () => {
             expect(seen).toBeLessThan(5_000);
         } finally {
             await db.close();
+        }
+    }, 120_000);
+
+    it("binds values locally and inlines them on an attached instance", async () => {
+        const db = new DuckdbQuackInstance();
+        const server = new DuckdbQuackServer({ port: freePort(), token: "own-token" });
+        const client = new DuckdbQuackInstance({ url: server.url, token: "own-token" });
+        const columns = [
+            { name: "id", type: "string", primaryKey: true },
+            { name: "ts", type: "timestamp" },
+            { name: "data", type: "json" },
+        ];
+        try {
+            await db.createTable("events", columns);
+            await db.ingest({
+                table: "events",
+                rows: [{ id: "a-1", data: { ref: "A" } }, { id: "b-2", data: { ref: "B" } }],
+            });
+            await db.flush();
+            await server.start();
+            await client.createTable("events", columns);
+            await client.ingest({
+                table: "events",
+                rows: [{ id: "a-1", data: { ref: "A" } }, { id: "b-2", data: { ref: "B" } }],
+            });
+            await client.flush();
+
+            for (const [label, source] of [["local", db], ["remote", client]] as const) {
+                void label;
+                const ids: string[] = [];
+                for await (const batch of source.stream("SELECT id FROM events WHERE id = $1", { values: ["a-1"] })) {
+                    for (const row of batch.rows) ids.push(row.id as string);
+                }
+                expect(ids).toEqual(["a-1"]);
+
+                // The value is a literal, never SQL: a quote in it stays data.
+                let injected = 0;
+                for await (const batch of source.stream("SELECT id FROM events WHERE id = $1", { values: ["a' OR '1'='1"] })) {
+                    injected += batch.rows.length;
+                }
+                expect(injected).toBe(0);
+            }
+        } finally {
+            await client.close().catch(() => { });
+            await server.stop();
+            await db.close();
+        }
+    }, 180_000);
+
+    it("wraps a bad statement in a DuckdbQuackError and counts the error", async () => {
+        const db = new DuckdbQuackInstance();
+        try {
+            await db.connect();
+            const before = db.stats.errors;
+            await expect((async () => {
+                for await (const batch of db.stream("SELECT * FROM no_such_table")) void batch;
+            })()).rejects.toMatchObject({ code: "DUCKDB_ERROR" });
+            expect(db.stats.errors).toBe(before + 1);
+        } finally {
+            await db.close();
+        }
+    }, 120_000);
+
+    it("re-attaches and retries a stream after the server restarts", async () => {
+        const directory = await mkdtemp(join(tmpdir(), "quack-stream-reattach-"));
+        const file = join(directory, "stream.duckdb");
+        const port = freePort();
+        const token = "stream-token";
+
+        const first = new DuckdbQuackServer({ port, token, dbPath: file });
+        await first.start();
+        const db = new DuckdbQuackInstance({ url: first.url, token });
+        try {
+            await db.exec("CREATE TABLE t AS SELECT 21 AS n");
+            await first.stop();
+
+            const second = new DuckdbQuackServer({ port, token, dbPath: file });
+            await second.start();
+            try {
+                // No try/catch, no manual reattach: a stream retries the open once,
+                // like `exec` does for a read.
+                const rows: unknown[] = [];
+                for await (const batch of db.stream("SELECT n FROM t")) rows.push(...batch.rows);
+                expect(rows).toEqual([{ n: 21 }]);
+                expect(db.stats.retries).toBe(1);
+            } finally {
+                await second.stop();
+            }
+        } finally {
+            await db.close().catch(() => { });
+            await rm(directory, { recursive: true, force: true });
         }
     }, 120_000);
 });

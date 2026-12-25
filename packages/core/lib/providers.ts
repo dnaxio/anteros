@@ -1,6 +1,10 @@
 import { AppError } from "./error";
 import { logger } from "../utils/logger";
+import { strictSchema } from "./jsonSchema";
 import type {
+    AgentArtifact,
+    AgentCapabilities,
+    AgentCitation,
     AgentProtocol,
     AgentMediaPart,
     AgentMessage,
@@ -49,12 +53,21 @@ export type ModelChatRequest = {
     signal?: AbortSignal;
     /** Ask for a JSON object (OpenAI-compatible providers: `response_format`). */
     json?: boolean;
+    /** Ask the provider for strict schemas (OpenAI structured outputs). */
+    strict?: boolean;
     /**
      * Ask for a JSON object **matching this schema** — what the provider can really
      * enforce: `response_format.json_schema` on OpenAI-compatible gateways, a forced
      * tool on Anthropic (which has no such field). Takes precedence over `json`.
      */
     jsonSchema?: { name: string; description?: string; schema: any };
+    /**
+     * Identity of the conversation for a stateful protocol (`openai-responses` with
+     * `options.store`): the adapter keeps `previous_response_id` under this key.
+     */
+    stateKey?: string;
+    /** The persisted Responses state, when the agent has a memory store. */
+    responsesState?: { responseId: string; sentCount: number };
 };
 
 export type ModelChatResponse = {
@@ -66,6 +79,16 @@ export type ModelChatResponse = {
     reasoning?: string;
     /** The raw reasoning blocks — Anthropic needs them echoed back with a tool round. */
     thinking?: AgentThinkingBlock[];
+    /** Hosted-tool items, kept raw (replayed when the provider does not store them). */
+    providerItems?: any[];
+    /** Sources cited by a hosted tool (`web_search`, `file_search`). */
+    citations?: AgentCitation[];
+    /** Logs / files produced by hosted code execution. */
+    artifacts?: AgentArtifact[];
+    /** Hosted-tool calls made by this turn. */
+    hosted?: { webSearch?: number; fileSearch?: number; codeExecution?: number };
+    /** The Responses state to persist for the next turn (`store: true`). */
+    responseState?: { responseId: string; sentCount: number };
     raw?: any;
 };
 
@@ -79,6 +102,11 @@ export type ModelStreamEvent =
      */
     | { type: "thinking_blocks"; blocks: AgentThinkingBlock[] }
     | { type: "tool_call"; index: number; id?: string; name?: string; argsText?: string }
+    | { type: "citation"; citation: AgentCitation }
+    | { type: "artifact"; artifact: AgentArtifact }
+    | { type: "provider_items"; items: any[] }
+    | { type: "hosted"; hosted: { webSearch?: number; fileSearch?: number; codeExecution?: number } }
+    | { type: "response_state"; state: { responseId: string; sentCount: number } }
     | { type: "usage"; usage: Partial<AgentUsage> }
     | { type: "finish"; finishReason: string };
 
@@ -92,11 +120,13 @@ export type ModelAdapter = {
 
 const DEFAULT_BASE_URL: Record<AgentProtocol, string> = {
     openai: "https://api.openai.com/v1",
+    "openai-responses": "https://api.openai.com/v1",
     anthropic: "https://api.anthropic.com",
 };
 
 const ENV_API_KEY: Record<AgentProtocol, string[]> = {
     openai: ["ANTEROS_AI_API_KEY", "OPENAI_API_KEY"],
+    "openai-responses": ["ANTEROS_AI_API_KEY", "OPENAI_API_KEY"],
     anthropic: ["ANTEROS_AI_API_KEY", "ANTHROPIC_API_KEY"],
 };
 
@@ -115,8 +145,8 @@ const EMPTY_USAGE: AgentUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 
  */
 function resolveProtocol(provider: AgentProvider): AgentProtocol {
     const protocol = provider.protocol ?? provider.compatible ?? "openai";
-    if (protocol !== "openai" && protocol !== "anthropic") {
-        throw new AppError(`Unknown provider 'protocol': '${protocol}' — expected 'openai' or 'anthropic'`, {
+    if (protocol !== "openai" && protocol !== "openai-responses" && protocol !== "anthropic") {
+        throw new AppError(`Unknown provider 'protocol': '${protocol}' — expected 'openai', 'openai-responses' or 'anthropic'`, {
             status: 500,
             code: "AGENT_PROVIDER_INVALID",
         });
@@ -305,7 +335,8 @@ function anthropicMessages(messages: AgentMessage[]): { system: string | undefin
             case "assistant": {
                 // The thinking blocks come first and **as returned**: Anthropic rejects a
                 // tool round whose assistant turn lost its signed reasoning blocks.
-                const blocks: any[] = [...(message.thinking ?? [])];
+                // Hosted-tool blocks (`server_tool_use`, results) are echoed verbatim.
+                const blocks: any[] = [...(message.providerItems ?? []), ...(message.thinking ?? [])];
                 if (message.content) blocks.push({ type: "text", text: message.content });
                 for (const call of message.toolCalls ?? []) {
                     blocks.push({ type: "tool_use", id: call.id, name: call.name, input: call.args ?? {} });
@@ -337,13 +368,14 @@ function anthropicMessages(messages: AgentMessage[]): { system: string | undefin
     return { system: systems.length ? systems.join("\n\n") : undefined, messages: out };
 }
 
-function openaiToolSpecs(tools: AgentToolSpec[]): any[] {
+function openaiToolSpecs(tools: AgentToolSpec[], strict = false): any[] {
     return tools.map((tool) => ({
         type: "function",
         function: {
             name: tool.name,
             description: tool.description,
-            parameters: tool.parameters,
+            parameters: strict ? strictSchema(tool.parameters) : tool.parameters,
+            ...(strict ? { strict: true } : {}),
         },
     }));
 }
@@ -422,8 +454,10 @@ function normalizeFinishReason(reason: string | null | undefined): string {
 
 function mapUsage(raw: any, protocol: AgentProtocol): AgentUsage {
     if (!raw) return { ...EMPTY_USAGE };
-    const input = protocol === "anthropic" ? raw.input_tokens : raw.prompt_tokens;
-    const output = protocol === "anthropic" ? raw.output_tokens : raw.completion_tokens;
+    // Anthropic and Responses spell them `input_tokens` / `output_tokens`;
+    // Chat Completions spells them `prompt_tokens` / `completion_tokens`
+    const input = raw.input_tokens ?? raw.prompt_tokens;
+    const output = raw.output_tokens ?? raw.completion_tokens;
     const inputTokens = Number(input ?? 0);
     const outputTokens = Number(output ?? 0);
     return {
@@ -447,9 +481,70 @@ function providerErrorMessage(body: string, status: number): string {
     return body.slice(0, 500) || `HTTP ${status}`;
 }
 
+// ─── Rate limit awareness (F14) ───────────────────────────────────────────
+
+/** Base delay of the exponential backoff, before jitter. */
+const RETRY_BASE_MS = 250;
+/** A `Retry-After` larger than this is capped — a provider must not park a run for hours. */
+const RETRY_MAX_WAIT_MS = 60_000;
+
+/**
+ * `Retry-After` → milliseconds. The header is a number of seconds
+ * (`Retry-After: 2`) or an HTTP date. `null` when absent or unreadable.
+ */
+function parseRetryAfter(headers: Headers | undefined | null): number | null {
+    const raw = headers?.get?.("retry-after")?.trim();
+    if (!raw) return null;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const at = Date.parse(raw);
+    if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+    return null;
+}
+
+/** Delay before the next attempt: `Retry-After` first, exponential otherwise, then jitter. */
+function retryDelay(attempt: number, retryAfterMs: number | null): number {
+    const base = retryAfterMs !== null ? retryAfterMs : RETRY_BASE_MS * Math.pow(2, attempt);
+    return Math.min(Math.max(base, 0), RETRY_MAX_WAIT_MS) + Math.floor(Math.random() * 100);
+}
+
+/** One token bucket per provider origin — `options.rateLimit` (requests per minute). */
+type TokenBucket = { tokens: number; updatedAt: number; rpm: number };
+const rateBuckets = new Map<string, TokenBucket>();
+
+/**
+ * Wait until the provider's bucket gives a token. `limit` is requests per minute
+ * (a number) or `{ rpm, burst }`; unset disables the bucket. The burst defaults to
+ * `max(1, ceil(rpm / 6))` (six seconds of budget).
+ */
+async function waitForToken(url: string, limit: number | { rpm?: number; burst?: number } | undefined): Promise<void> {
+    const rpm = typeof limit === "number" ? limit : limit?.rpm;
+    if (!rpm || rpm <= 0) return;
+    const burst = (typeof limit === "object" && limit?.burst) || Math.max(1, Math.ceil(rpm / 6));
+    let key: string;
+    try { key = new URL(url).origin; } catch { key = url; }
+
+    const now = Date.now();
+    let bucket = rateBuckets.get(key);
+    if (!bucket) { bucket = { tokens: burst, updatedAt: now, rpm }; rateBuckets.set(key, bucket); }
+    bucket.rpm = rpm;
+    bucket.tokens = Math.min(burst, bucket.tokens + ((now - bucket.updatedAt) / 60_000) * rpm);
+    bucket.updatedAt = now;
+
+    if (bucket.tokens >= 1) { bucket.tokens -= 1; return; }
+    await Bun.sleep(Math.ceil(((1 - bucket.tokens) / rpm) * 60_000));
+    bucket.tokens = 0;
+    bucket.updatedAt = Date.now();
+}
+
 /**
  * Fetch with retries on network failures, 429 and 5xx.
  * HTTP-specific (it inspects the status code), unlike the replication retry.
+ *
+ * F14 — a 429/503 honours the provider's `Retry-After` (capped) instead of a fixed
+ * delay, every wait is jittered so parallel runs do not retry in lock-step, and an
+ * optional token bucket (`provider.options.rateLimit`, requests per minute) spaces
+ * the calls of one provider origin before they reach it.
  */
 async function fetchWithRetry(
     url: string,
@@ -465,15 +560,22 @@ async function fetchWithRetry(
 
     for (let attempt = 0; attempt <= retries; attempt++) {
         if (callerSignal?.aborted) throw abortedError();
+        if (attempt === 0) await waitForToken(url, (options as any).rateLimit);
         const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(callerSignal ? [callerSignal] : [])]);
+        let retryAfter: number | null = null;
         try {
             const response = await fetch(url, { ...init, signal });
             if (response.status === 429 || response.status >= 500) {
+                retryAfter = parseRetryAfter(response.headers);
                 const body = await response.text().catch(() => "");
                 lastError = new AppError(`Provider error (${response.status}): ${providerErrorMessage(body, response.status)}`, {
                     status: 502,
                     code: "AGENT_PROVIDER_ERROR",
-                    reason: { provider: protocol, status: response.status },
+                    reason: {
+                        provider: protocol,
+                        status: response.status,
+                        ...(retryAfter !== null ? { retryAfterMs: retryAfter } : {}),
+                    },
                 });
             } else {
                 return response;
@@ -494,7 +596,10 @@ async function fetchWithRetry(
             }
         }
 
-        if (attempt < retries) await Bun.sleep(250 * Math.pow(2, attempt));
+        if (attempt < retries) {
+            await Bun.sleep(retryDelay(attempt, retryAfter));
+            retryAfter = null;
+        }
     }
 
     throw lastError;
@@ -545,6 +650,32 @@ function streamError(payload: any, protocol: AgentProtocol): AppError | null {
     });
 }
 
+/**
+ * Hosted tools (`web_search`, `file_search`, `code_interpreter`) are an
+ * `openai-responses` capability. Any other protocol **refuses** the run rather
+ * than silently dropping the tools — a capability that does nothing is worse than
+ * an error the caller can read.
+ */
+function assertCapabilities(protocol: AgentProtocol, capabilities?: AgentCapabilities): void {
+    if (!capabilities) return;
+    const unsupported: string[] = [];
+    if (capabilities.webSearch && protocol !== "openai-responses" && protocol !== "anthropic") {
+        unsupported.push("webSearch");
+    }
+    if (capabilities.fileSearch && protocol !== "openai-responses") {
+        unsupported.push("fileSearch");
+    }
+    if (capabilities.codeExecution && protocol !== "openai-responses" && protocol !== "anthropic") {
+        unsupported.push("codeExecution");
+    }
+    if (unsupported.length) {
+        throw new AppError(
+            `Capability not supported by '${protocol}': ${unsupported.join(", ")} — use 'openai-responses' (web/file search, code) or 'anthropic' (web search, code), or an MCP tool`,
+            { status: 500, code: "AGENT_CAPABILITY_UNSUPPORTED" },
+        );
+    }
+}
+
 // ─── OpenAI-compatible adapter ───────────────────────────────────────────
 
 function openaiAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelAdapter {
@@ -558,14 +689,19 @@ function openaiAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelA
         ...(provider.headers ?? {}),
     });
 
-    const body = (req: ModelChatRequest, stream: boolean, downgrade = false): any => {
+    const body = (
+        req: ModelChatRequest,
+        stream: boolean,
+        opts: { downgradeSchema?: boolean; strict?: boolean } = {},
+    ): any => {
+        const strict = opts.strict ?? req.strict === true;
         const payload: any = {
             model: provider.model,
             messages: openaiMessages(req.system, req.messages),
             max_tokens: req.maxTokens ?? options.maxTokens ?? DEFAULT_MAX_TOKENS,
         };
         if (req.tools?.length) {
-            payload.tools = openaiToolSpecs(req.tools);
+            payload.tools = openaiToolSpecs(req.tools, strict);
             payload.tool_choice = openaiToolChoice(req.toolChoice) ?? "auto";
         }
         const thinking = thinkingOf(req.thinking);
@@ -575,13 +711,14 @@ function openaiAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelA
         if (options.topP !== undefined) payload.top_p = options.topP;
         // `json_schema` is the real constraint (the gateway validates against it);
         // `json_object` only says "an object" and leaves the shape to the prompt
-        if (req.jsonSchema && !downgrade) {
+        if (req.jsonSchema && !opts.downgradeSchema) {
             payload.response_format = {
                 type: "json_schema",
                 json_schema: {
                     name: req.jsonSchema.name,
                     ...(req.jsonSchema.description ? { description: req.jsonSchema.description } : {}),
-                    schema: req.jsonSchema.schema,
+                    schema: strict ? strictSchema(req.jsonSchema.schema) : req.jsonSchema.schema,
+                    ...(strict ? { strict: true } : {}),
                 },
             };
         } else if (req.json) {
@@ -601,27 +738,52 @@ function openaiAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelA
      * turn — better than failing the run.
      */
     const post = async (req: ModelChatRequest, stream: boolean): Promise<Response> => {
-        const send = (downgrade: boolean) => fetchWithRetry(url, {
+        const send = (opts: { downgradeSchema?: boolean; strict?: boolean }) => fetchWithRetry(url, {
             method: "POST",
             headers: headers(),
-            body: JSON.stringify(body(req, stream, downgrade)),
+            body: JSON.stringify(body(req, stream, opts)),
             signal: req.signal,
         }, provider, protocol);
+        const rebuild = (response: Response, text: string) =>
+            new Response(text, { status: response.status, headers: { "Content-Type": "application/json" } });
 
-        const response = await send(false);
+        let strict = req.strict === true;
+        let response = await send({ strict });
+
+        // A gateway may know `json_schema` but not `strict`: retry once without it
+        if (response.status === 400 && strict) {
+            const text = await response.text().catch(() => "");
+            if (/strict/i.test(text)) {
+                logger.file("warn", "agent: provider refused strict schemas, retrying without", {
+                    model: provider.model,
+                    provider: protocol,
+                });
+                strict = false;
+                response = await send({ strict });
+            } else if (!req.jsonSchema || !SCHEMA_UNSUPPORTED.test(text)) {
+                // Not about strict, not about the schema — hand the error back as it came
+                return rebuild(response, text);
+            } else {
+                // The schema itself was refused — downgrade it, keep the rest
+                logger.file("warn", "agent: provider refused json_schema, retrying with json_object", {
+                    model: provider.model,
+                    provider: protocol,
+                });
+                return send({ downgradeSchema: true, strict });
+            }
+        }
+
         if (response.ok || !req.jsonSchema || response.status !== 400) return response;
 
         const text = await response.text().catch(() => "");
         // Not about the schema — hand the error back as it came
-        if (!SCHEMA_UNSUPPORTED.test(text)) {
-            return new Response(text, { status: response.status, headers: { "Content-Type": "application/json" } });
-        }
+        if (!SCHEMA_UNSUPPORTED.test(text)) return rebuild(response, text);
 
         logger.file("warn", "agent: provider refused json_schema, retrying with json_object", {
             model: provider.model,
             provider: protocol,
         });
-        return send(true);
+        return send({ downgradeSchema: true, strict });
     };
 
     return {
@@ -715,6 +877,87 @@ function openaiAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelA
 
 // ─── Anthropic adapter ───────────────────────────────────────────────────
 
+/** One Anthropic citation block → our portable citation. */
+function anthropicCitation(entry: any): AgentCitation | null {
+    if (!entry) return null;
+    if (typeof entry.url === "string") {
+        return {
+            kind: "url",
+            url: entry.url,
+            ...(entry.title ? { title: entry.title } : {}),
+            ...(typeof entry.cited_text === "string" ? { text: entry.cited_text } : {}),
+        };
+    }
+    if (typeof entry.cited_text === "string") {
+        return {
+            kind: "file",
+            ...(entry.document_title ? { filename: entry.document_title } : {}),
+            text: entry.cited_text,
+            ...(Number.isFinite(entry.start_char_index) ? { startIndex: entry.start_char_index } : {}),
+            ...(Number.isFinite(entry.end_char_index) ? { endIndex: entry.end_char_index } : {}),
+        };
+    }
+    if (typeof entry.title === "string") return { kind: "file", filename: entry.title };
+    return null;
+}
+
+/**
+ * Anthropic's hosted-tool blocks: `server_tool_use` + `web_search_tool_result` /
+ * `code_execution_tool_result`. The blocks are kept raw (a replay must echo them),
+ * and their citations/artifacts are surfaced.
+ */
+function anthropicHostedBlocks(blocks: any[]): {
+    citations: AgentCitation[];
+    artifacts: AgentArtifact[];
+    providerItems: any[];
+    hosted: { webSearch: number; codeExecution: number };
+} {
+    const citations: AgentCitation[] = [];
+    const artifacts: AgentArtifact[] = [];
+    const providerItems: any[] = [];
+    const hosted = { webSearch: 0, codeExecution: 0 };
+
+    for (const block of blocks) {
+        switch (block?.type) {
+            case "server_tool_use":
+                providerItems.push(block);
+                if (block.name === "web_search") hosted.webSearch += 1;
+                if (typeof block.name === "string" && block.name.includes("code")) hosted.codeExecution += 1;
+                break;
+            case "web_search_tool_result":
+                providerItems.push(block);
+                for (const entry of block.content ?? []) {
+                    const citation = anthropicCitation(entry);
+                    if (citation) citations.push(citation);
+                }
+                break;
+            case "code_execution_tool_result":
+            case "bash_code_execution_tool_result": {
+                providerItems.push(block);
+                const content = block.content;
+                const entries = Array.isArray(content) ? content : content ? [content] : [];
+                for (const entry of entries) {
+                    if (typeof entry?.stdout === "string" || typeof entry?.stderr === "string") {
+                        const text = [entry.stdout, entry.stderr].filter(Boolean).join("\n");
+                        if (text) artifacts.push({ kind: "log", text });
+                    }
+                    for (const out of entry?.content ?? []) {
+                        if (out?.file_id) {
+                            artifacts.push({
+                                kind: "file",
+                                fileId: out.file_id,
+                                ...(out.mime_type ? { mimeType: out.mime_type } : {}),
+                            });
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return { citations, artifacts, providerItems, hosted };
+}
+
 function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelAdapter {
     const baseUrl = resolveBaseUrl(provider, protocol);
     const url = `${baseUrl}/v1/messages`;
@@ -762,7 +1005,27 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
         const schemaTool = wantsSchema(req)
             ? [{ name: SCHEMA_TOOL, description: "Return the answer as a JSON object matching the schema.", input_schema: req.jsonSchema!.schema }]
             : [];
-        const specs = [...(req.tools?.length ? anthropicToolSpecs(req.tools) : []), ...schemaTool];
+        // Hosted server tools — Anthropic runs them; they are not function tools
+        const serverTools: any[] = [];
+        const capabilities = provider.capabilities;
+        if (capabilities?.webSearch) {
+            const allowed = typeof capabilities.webSearch === "object"
+                ? capabilities.webSearch.allowedDomains
+                : undefined;
+            serverTools.push({
+                type: "web_search_20250305",
+                name: "web_search",
+                ...(allowed?.length ? { allowed_domains: allowed } : {}),
+            });
+        }
+        if (capabilities?.codeExecution) {
+            serverTools.push({ type: "code_execution_20250522", name: "code_execution" });
+        }
+        const specs = [
+            ...(req.tools?.length ? anthropicToolSpecs(req.tools) : []),
+            ...serverTools,
+            ...schemaTool,
+        ];
         if (specs.length) {
             payload.tools = options.cache
                 ? [...specs.slice(0, -1), { ...specs[specs.length - 1]!, cache_control: { type: "ephemeral" } }]
@@ -804,6 +1067,7 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
 
             const raw: any = await response.json();
             const blocks: any[] = Array.isArray(raw?.content) ? raw.content : [];
+            const hosted = anthropicHostedBlocks(blocks);
             const calls = blocks
                 .filter((block) => block?.type === "tool_use")
                 .map((block: any, index: number) => ({
@@ -817,11 +1081,24 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
             const forced = wantsSchema(req) ? calls.find((call) => call.name === SCHEMA_TOOL) : undefined;
             const toolCalls = forced ? calls.filter((call) => call !== forced) : calls;
 
+            // Text-block citations (`citations` on the block) join the hosted ones
+            const textCitations = blocks
+                .filter((block) => block?.type === "text")
+                .flatMap((block) => block.citations ?? [])
+                .map(anthropicCitation)
+                .filter((citation: AgentCitation | null): citation is AgentCitation => citation !== null);
+
             return {
                 text: forced
                     ? forced.argsText
                     : blocks.filter((block) => block?.type === "text").map((block) => block.text).join(""),
                 toolCalls,
+                ...(hosted.providerItems.length ? { providerItems: hosted.providerItems } : {}),
+                ...(hosted.citations.length || textCitations.length
+                    ? { citations: [...hosted.citations, ...textCitations] }
+                    : {}),
+                ...(hosted.artifacts.length ? { artifacts: hosted.artifacts } : {}),
+                ...(hosted.hosted.webSearch || hosted.hosted.codeExecution ? { hosted: hosted.hosted } : {}),
                 // The raw blocks are kept: a tool round must echo the **signed** ones back
                 ...(blocks.some((block) => block?.type === "thinking" || block?.type === "redacted_thinking")
                     ? {
@@ -843,6 +1120,8 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
             // Thinking blocks, accumulated by index — signatures included, so the run
             // can echo them back if the model then asks for a tool
             const thinking = new Map<number, any>();
+            // Hosted-tool blocks (`server_tool_use`, results) — collected whole
+            const serverBlocks: any[] = [];
             // Index of the forced schema tool, whose deltas are the answer itself
             let schemaBlock: number | null = null;
 
@@ -901,6 +1180,12 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
                             thinking.set(index, { type: "thinking", thinking: "" });
                         } else if (block?.type === "redacted_thinking" && block.data) {
                             thinking.set(index, { type: "redacted_thinking", data: block.data });
+                        } else if (block?.type === "server_tool_use"
+                            || block?.type === "web_search_tool_result"
+                            || block?.type === "code_execution_tool_result"
+                            || block?.type === "bash_code_execution_tool_result") {
+                            // Anthropic ran the tool: keep the block, do not execute it
+                            if (block) serverBlocks.push(block);
                         }
                         break;
                     }
@@ -918,6 +1203,9 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
                             const block = thinking.get(index) ?? { type: "thinking", thinking: "" };
                             block.signature = delta.signature;
                             thinking.set(index, block);
+                        } else if (delta?.type === "citations_delta" && delta.citation) {
+                            const citation = anthropicCitation(delta.citation);
+                            if (citation) yield { type: "citation", citation };
                         } else if (delta?.type === "input_json_delta" && delta.partial_json) {
                             // The schema tool's JSON is the answer, token by token
                             if (index === schemaBlock) {
@@ -946,6 +1234,20 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
                 }
             }
 
+            // Hosted-tool results are whole at the end of the message
+            const hosted = anthropicHostedBlocks(serverBlocks);
+            if (hosted.providerItems.length) yield { type: "provider_items", items: hosted.providerItems };
+            for (const artifact of hosted.artifacts) yield { type: "artifact", artifact };
+            if (!hosted.citations.length) {
+                // Citations of text blocks arrive as `citations_delta`; those of the
+                // server results are only known now
+            } else {
+                for (const citation of hosted.citations) yield { type: "citation", citation };
+            }
+            if (hosted.hosted.webSearch || hosted.hosted.codeExecution) {
+                yield { type: "hosted", hosted: hosted.hosted };
+            }
+
             // The reasoning blocks, whole and signed — what a tool round must echo
             if (thinking.size) {
                 yield {
@@ -963,14 +1265,505 @@ function anthropicAdapter(provider: AgentProvider, protocol: AgentProtocol): Mod
  * Build the adapter for a provider — resolves the key, the base URL and the
  * defaults once, so a run never re-reads the environment.
  */
+
+// ─── OpenAI Responses adapter ────────────────────────────────────────────
+
+/**
+ * In-process state of `previous_response_id`, by `stateKey` (agent + thread).
+ *
+ * The Responses API can hold the conversation server-side; we only keep the id of
+ * the last response and how many messages it already covers. It is **not durable**
+ * across processes — the durable half stays our own memory store, and `store:false`
+ * (the default) never uses it.
+ */
+type ResponsesState = { responseId: string; sentCount: number };
+const responsesState = new Map<string, ResponsesState>();
+const RESPONSES_STATE_MAX = 1_000;
+
+/** Forget the Responses state of one conversation (or all of them). */
+function resetResponsesState(key?: string): void {
+    if (key === undefined) responsesState.clear();
+    else responsesState.delete(key);
+}
+
+/** A content part in the Responses input format (`input_text`, `input_image`…). */
+function responsesContent(content: string | AgentMediaPart[]): any {
+    if (typeof content === "string") return content;
+    return content.map((part) => {
+        switch (part.type) {
+            case "text":
+                return { type: "input_text", text: part.text };
+            case "image":
+                return {
+                    type: "input_image",
+                    image_url: part.url ?? `data:${part.mimeType ?? "image/png"};base64,${part.data}`,
+                };
+            case "file":
+                return {
+                    type: "input_file",
+                    filename: part.name ?? "document.pdf",
+                    file_data: part.url ?? `data:${part.mimeType ?? "application/pdf"};base64,${part.data}`,
+                };
+            default:
+                throw unsupportedPart(part);
+        }
+    });
+}
+
+/**
+ * The `input` items of a request. When `previous` is set, the server already holds
+ * everything up to `from`: only the **new** turns are sent, and assistant messages
+ * are dropped (their content, tool calls and reasoning items are server-side).
+ */
+function responsesInput(messages: AgentMessage[], previous: boolean, from = 0): any[] {
+    const out: any[] = [];
+    for (const message of messages.slice(from)) {
+        switch (message.role) {
+            case "system":
+            case "developer":
+                out.push({ role: message.role, content: responsesContent(message.content) });
+                break;
+            case "user":
+                out.push({
+                    role: "user",
+                    content: responsesContent(message.content),
+                    ...(message.name ? { name: message.name } : {}),
+                });
+                break;
+            case "assistant": {
+                if (previous) break; // already stored server-side
+                for (const item of message.providerItems ?? []) out.push(item);
+                for (const block of message.thinking ?? []) out.push(block);
+                if (typeof message.content === "string" && message.content) {
+                    out.push({
+                        type: "message",
+                        role: "assistant",
+                        content: [{ type: "output_text", text: message.content }],
+                    });
+                }
+                for (const call of message.toolCalls ?? []) {
+                    out.push({
+                        type: "function_call",
+                        call_id: call.id,
+                        name: call.name,
+                        arguments: call.argsText ?? JSON.stringify(call.args ?? {}),
+                    });
+                }
+                break;
+            }
+            case "tool":
+                out.push({
+                    type: "function_call_output",
+                    call_id: message.toolCallId,
+                    output: toolText(message.content),
+                });
+                break;
+        }
+    }
+    return out;
+}
+
+/** Flat function tools — the Responses shape (no nested `function`). */
+function responsesToolSpecs(tools: AgentToolSpec[], strict = false): any[] {
+    return tools.map((tool) => ({
+        type: "function",
+        name: tool.name,
+        description: tool.description,
+        parameters: strict ? strictSchema(tool.parameters) : tool.parameters,
+        ...(strict ? { strict: true } : {}),
+    }));
+}
+
+function responsesToolChoice(choice?: AgentToolChoice): any | undefined {
+    if (!choice || choice === "auto") return undefined;
+    if (choice === "none" || choice === "required") return choice;
+    return { type: "function", name: choice.name };
+}
+
+function responsesAdapter(provider: AgentProvider, protocol: AgentProtocol): ModelAdapter {
+    const baseUrl = resolveBaseUrl(provider, protocol);
+    const url = `${baseUrl}/responses`;
+    const options = provider.options ?? {};
+    const stateful = options.store === true;
+
+    const headers = (): Record<string, string> => ({
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${resolveApiKey(provider, protocol)}`,
+        ...(provider.headers ?? {}),
+    });
+
+    const stateOf = (req: ModelChatRequest): ResponsesState | undefined => {
+        if (!stateful) return undefined;
+        // The agent's durable state (memory) wins; the Map is the fallback for a
+        // stateless run that still wants server-side continuity in this process
+        if (req.responsesState) return req.responsesState;
+        return req.stateKey ? responsesState.get(req.stateKey) : undefined;
+    };
+
+    const remember = (req: ModelChatRequest, response: any): ResponsesState | undefined => {
+        if (!stateful || !response?.id) return undefined;
+        const state = { responseId: String(response.id), sentCount: req.messages.length };
+        if (req.stateKey) {
+            responsesState.set(req.stateKey, state);
+            if (responsesState.size > RESPONSES_STATE_MAX) {
+                const oldest = responsesState.keys().next().value;
+                if (oldest !== undefined) responsesState.delete(oldest);
+            }
+        }
+        return state;
+    };
+
+    const body = (req: ModelChatRequest, stream: boolean): any => {
+        const strict = req.strict === true;
+        const state = stateOf(req);
+        // With memory, the local history is longer than what the server already has:
+        // send the slice. Without memory the run only holds its own new messages —
+        // sending from 0 (assistant turns are dropped anyway) is what the server needs.
+        const from = state && req.messages.length > state.sentCount ? state.sentCount : 0;
+        const payload: any = {
+            model: provider.model,
+            input: responsesInput(req.messages, state !== undefined, from),
+            max_output_tokens: req.maxTokens ?? options.maxTokens ?? DEFAULT_MAX_TOKENS,
+            // Only `store: true` keeps the conversation server-side (and enables
+            // `previous_response_id` on the next turn)
+            store: stateful,
+        };
+        if (req.system) payload.instructions = req.system;
+        if (state) payload.previous_response_id = state.responseId;
+
+        const thinking = thinkingOf(req.thinking);
+        if (thinking) payload.reasoning = { effort: thinking.effort, summary: "auto" };
+
+        const tools: any[] = req.tools?.length ? responsesToolSpecs(req.tools, strict) : [];
+        const capabilities = provider.capabilities;
+        if (capabilities?.webSearch) {
+            const allowed = typeof capabilities.webSearch === "object"
+                ? capabilities.webSearch.allowedDomains
+                : undefined;
+            tools.push({
+                type: "web_search",
+                ...(allowed?.length ? { filters: { allowed_domains: allowed } } : {}),
+            });
+        }
+        if (capabilities?.fileSearch) {
+            tools.push({
+                type: "file_search",
+                vector_store_ids: capabilities.fileSearch.vectorStoreIds,
+                ...(capabilities.fileSearch.maxResults ? { max_num_results: capabilities.fileSearch.maxResults } : {}),
+            });
+        }
+        if (capabilities?.codeExecution) {
+            tools.push({ type: "code_interpreter", container: { type: "auto" } });
+        }
+        if (tools.length) {
+            payload.tools = tools;
+            // `tool_choice` names a **function**; hosted tools are chosen by the model
+            const choice = req.tools?.length ? responsesToolChoice(req.toolChoice) : undefined;
+            if (choice !== undefined) payload.tool_choice = choice;
+        }
+        // Hosted-tool details are opt-in on the wire: without `include`, the response
+        // carries the call but not what it found (no file passages, no source list)
+        const include: string[] = [];
+        if (capabilities?.fileSearch) include.push("file_search_call.results");
+        if (capabilities?.webSearch) include.push("web_search_call.action.sources");
+        if (include.length) payload.include = include;
+
+        if (req.jsonSchema) {
+            payload.text = {
+                format: {
+                    type: "json_schema",
+                    name: req.jsonSchema.name,
+                    ...(req.jsonSchema.description ? { description: req.jsonSchema.description } : {}),
+                    schema: strict ? strictSchema(req.jsonSchema.schema) : req.jsonSchema.schema,
+                    ...(strict ? { strict: true } : {}),
+                },
+            };
+        } else if (req.json) {
+            payload.text = { format: { type: "json_object" } };
+        }
+
+        const temperature = req.temperature ?? options.temperature;
+        // A reasoning response owns the sampling: omit temperature when thinking is on
+        if (temperature !== undefined && !thinking) payload.temperature = temperature;
+        if (options.topP !== undefined && !thinking) payload.top_p = options.topP;
+        if (stream) payload.stream = true;
+        return payload;
+    };
+
+    const parse = (raw: any): ModelChatResponse => {
+        const output = Array.isArray(raw?.output) ? raw.output : [];
+        let text = "";
+        const toolCalls: Array<{ id: string; name: string; argsText: string }> = [];
+        const thinking: AgentThinkingBlock[] = [];
+        const citations: AgentCitation[] = [];
+        const artifacts: AgentArtifact[] = [];
+        const providerItems: any[] = [];
+        const hosted = { webSearch: 0, fileSearch: 0, codeExecution: 0 };
+
+        const cite = (entry: any) => {
+            if (entry?.type === "url_citation" && typeof entry.url === "string") {
+                citations.push({
+                    kind: "url",
+                    url: entry.url,
+                    ...(entry.title ? { title: entry.title } : {}),
+                    ...(Number.isFinite(entry.start_index) ? { startIndex: entry.start_index } : {}),
+                    ...(Number.isFinite(entry.end_index) ? { endIndex: entry.end_index } : {}),
+                });
+            }
+            if (entry?.type === "file_citation" && typeof entry.file_id === "string") {
+                citations.push({
+                    kind: "file",
+                    fileId: entry.file_id,
+                    ...(entry.filename ? { filename: entry.filename } : {}),
+                });
+            }
+        };
+
+        for (const item of output) {
+            switch (item?.type) {
+                case "message":
+                    for (const block of item.content ?? []) {
+                        if (block?.type === "output_text" && typeof block.text === "string") text += block.text;
+                        for (const annotation of block?.annotations ?? []) cite(annotation);
+                    }
+                    break;
+                case "function_call":
+                    toolCalls.push({
+                        id: String(item.call_id ?? item.id ?? `call_${toolCalls.length}`),
+                        name: String(item.name ?? "unknown"),
+                        argsText: typeof item.arguments === "string"
+                            ? item.arguments
+                            : JSON.stringify(item.arguments ?? {}),
+                    });
+                    break;
+                case "reasoning":
+                    thinking.push(item);
+                    providerItems.push(item);
+                    break;
+                case "web_search_call":
+                    providerItems.push(item);
+                    hosted.webSearch += 1;
+                    for (const source of item.action?.sources ?? []) {
+                        if (typeof source?.url === "string") {
+                            citations.push({ kind: "url", url: source.url, ...(source.title ? { title: source.title } : {}) });
+                        }
+                    }
+                    break;
+                case "file_search_call":
+                    providerItems.push(item);
+                    hosted.fileSearch += 1;
+                    for (const result of item.results ?? []) {
+                        citations.push({
+                            kind: "file",
+                            ...(result.file_id ? { fileId: result.file_id } : {}),
+                            ...(result.filename ? { filename: result.filename } : {}),
+                            ...(Number.isFinite(result.score) ? { score: result.score } : {}),
+                            ...(result.text ? { text: result.text } : {}),
+                        });
+                    }
+                    break;
+                case "code_interpreter_call":
+                    providerItems.push(item);
+                    hosted.codeExecution += 1;
+                    for (const entry of item.outputs ?? []) {
+                        if (entry?.type === "logs" && typeof entry.logs === "string") {
+                            artifacts.push({ kind: "log", text: entry.logs });
+                        } else if (entry?.type === "image") {
+                            artifacts.push({
+                                kind: "image",
+                                ...(entry.file_id ? { fileId: entry.file_id } : {}),
+                                ...(entry.url ? { url: entry.url } : {}),
+                                mimeType: entry.mime_type ?? "image/png",
+                            });
+                        } else if (entry?.file_id) {
+                            artifacts.push({
+                                kind: "file",
+                                fileId: entry.file_id,
+                                ...(entry.mime_type ? { mimeType: entry.mime_type } : {}),
+                            });
+                        }
+                    }
+                    break;
+                default:
+                    // Any other hosted item is preserved for the next turn, not executed
+                    if (item?.type) providerItems.push(item);
+                    break;
+            }
+        }
+
+        const status = raw?.status ?? "completed";
+        const incomplete = raw?.incomplete_details?.reason;
+        const finishReason = status === "failed"
+            ? "error"
+            : status === "incomplete"
+                ? normalizeFinishReason(incomplete === "max_output_tokens" ? "length" : incomplete)
+                : "stop";
+
+        return {
+            text,
+            toolCalls,
+            finishReason,
+            usage: mapUsage(raw?.usage, protocol),
+            ...(thinking.length ? { thinking } : {}),
+            ...(providerItems.length ? { providerItems } : {}),
+            ...(citations.length ? { citations } : {}),
+            ...(artifacts.length ? { artifacts } : {}),
+            ...(hosted.webSearch || hosted.fileSearch || hosted.codeExecution ? { hosted } : {}),
+            raw,
+        };
+    };
+
+    return {
+        protocol,
+        model: provider.model,
+
+        async chat(req) {
+            const response = await fetchWithRetry(url, {
+                method: "POST",
+                headers: headers(),
+                body: JSON.stringify(body(req, false)),
+                signal: req.signal,
+            }, provider, protocol);
+
+            if (!response.ok) {
+                const text = await response.text().catch(() => "");
+                throw new AppError(`Provider error (${response.status}): ${providerErrorMessage(text, response.status)}`, {
+                    status: 502,
+                    code: "AGENT_PROVIDER_ERROR",
+                    reason: { provider: protocol, status: response.status },
+                });
+            }
+
+            const raw = await response.json();
+            const responseState = remember(req, raw);
+            return { ...parse(raw), ...(responseState ? { responseState } : {}) };
+        },
+
+        async *chatStream(req) {
+            const response = await fetchWithRetry(url, {
+                method: "POST",
+                headers: headers(),
+                body: JSON.stringify(body(req, true)),
+                signal: req.signal,
+            }, provider, protocol);
+
+            if (!response.ok || !response.body) {
+                const text = await response.text().catch(() => "");
+                throw new AppError(`Provider error (${response.status}): ${providerErrorMessage(text, response.status)}`, {
+                    status: 502,
+                    code: "AGENT_PROVIDER_ERROR",
+                    reason: { provider: protocol, status: response.status },
+                });
+            }
+
+            const tools = new Map<string, { index: number; id?: string; name?: string }>();
+            const reasoning = new Map<string, AgentThinkingBlock>();
+
+            for await (const data of sseData(response.body)) {
+                if (data === "[DONE]") return;
+                let payload: any;
+                try {
+                    payload = JSON.parse(data);
+                } catch {
+                    continue;
+                }
+
+                const type = payload?.type;
+                if (type === "error" || (payload?.error && !type)) {
+                    const error = streamError(payload, protocol);
+                    if (error) throw error;
+                }
+
+                switch (type) {
+                    case "response.created":
+                        break;
+
+                    case "response.output_text.delta":
+                        if (typeof payload.delta === "string" && payload.delta) yield { type: "text", text: payload.delta };
+                        break;
+
+                    case "response.reasoning_summary_text.delta":
+                    case "response.reasoning_text.delta":
+                        if (typeof payload.delta === "string" && payload.delta) yield { type: "reasoning", text: payload.delta };
+                        break;
+
+                    case "response.output_item.added": {
+                        const item = payload.item;
+                        if (item?.type === "function_call") {
+                            const index = Number(payload.output_index ?? 0);
+                            const info = {
+                                index,
+                                id: String(item.call_id ?? item.id ?? `call_${index}`),
+                                name: String(item.name ?? "unknown"),
+                            };
+                            tools.set(String(item.id ?? payload.item_id ?? index), info);
+                            yield { type: "tool_call", index, id: info.id, name: info.name };
+                        }
+                        break;
+                    }
+
+                    case "response.function_call_arguments.delta": {
+                        const key = String(payload.item_id ?? payload.output_index ?? 0);
+                        const info = tools.get(key);
+                        if (typeof payload.delta === "string" && payload.delta) {
+                            yield { type: "tool_call", index: info?.index ?? Number(payload.output_index ?? 0), argsText: payload.delta };
+                        }
+                        break;
+                    }
+
+                    case "response.output_item.done": {
+                        const item = payload.item;
+                        if (item?.type === "reasoning") reasoning.set(String(item.id ?? payload.item_id ?? reasoning.size), item);
+                        break;
+                    }
+
+                    case "response.completed":
+                    case "response.incomplete": {
+                        const raw = payload.response;
+                        remember(req, raw);
+                        // Hosted-tool results are only complete at the end: surface
+                        // their citations/artifacts once, then the finish event
+                        const parsed = parse(raw);
+                        const responseState = remember(req, raw);
+                        if (responseState) yield { type: "response_state", state: responseState };
+                        for (const citation of parsed.citations ?? []) yield { type: "citation", citation };
+                        for (const artifact of parsed.artifacts ?? []) yield { type: "artifact", artifact };
+                        if (parsed.providerItems?.length) yield { type: "provider_items", items: parsed.providerItems };
+                        if (parsed.hosted) yield { type: "hosted", hosted: parsed.hosted };
+                        if (raw?.usage) yield { type: "usage", usage: mapUsage(raw.usage, protocol) };
+                        const reason = raw?.incomplete_details?.reason;
+                        yield {
+                            type: "finish",
+                            finishReason: type === "response.incomplete"
+                                ? normalizeFinishReason(reason === "max_output_tokens" ? "length" : reason)
+                                : "stop",
+                        };
+                        if (reasoning.size) yield { type: "thinking_blocks", blocks: [...reasoning.values()] };
+                        return;
+                    }
+
+                    case "response.failed": {
+                        const message = payload?.response?.error?.message ?? "The response failed";
+                        throw new AppError(`Provider stream error: ${message}`, {
+                            status: 502,
+                            code: "AGENT_PROVIDER_ERROR",
+                            reason: { provider: protocol },
+                        });
+                    }
+                }
+            }
+        },
+    };
+}
+
 function resolveProvider(provider: AgentProvider): ModelAdapter {
     if (!provider?.model) {
         throw new AppError("`provider.model` is required", { status: 500, code: "AGENT_PROVIDER_INVALID" });
     }
     const protocol = resolveProtocol(provider);
-    return protocol === "anthropic"
-        ? anthropicAdapter(provider, protocol)
-        : openaiAdapter(provider, protocol);
+    if (protocol === "anthropic") return anthropicAdapter(provider, protocol);
+    if (protocol === "openai-responses") return responsesAdapter(provider, protocol);
+    return openaiAdapter(provider, protocol);
 }
 
 export {
@@ -982,6 +1775,7 @@ export {
     resolveApiKey,
     resolveBaseUrl,
     resolveProvider,
+    assertCapabilities,
     openaiContent,
     openaiMessages,
     anthropicContent,
@@ -990,5 +1784,6 @@ export {
     anthropicToolSpecs,
     normalizeFinishReason,
     mapUsage,
+    resetResponsesState,
     sseData,
 };

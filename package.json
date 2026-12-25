@@ -8,8 +8,19 @@
     "packages/*",
     "demo/"
   ],
+  "scripts": {
+    "test": "bun test packages/core/tests",
+    "test:sdk": "bun test packages/sdk/tests",
+    "typecheck": "bunx tsc --noEmit -p packages/core/tsconfig.json",
+    "test:security": "bun test packages/core/tests/security.test.ts packages/core/tests/jwt-hygiene.test.ts packages/core/tests/jwt-tenant.test.ts packages/core/tests/jwt-revocation.test.ts packages/core/tests/jwt-cookie.test.ts packages/core/tests/login-lockout.test.ts packages/core/tests/login-private-fields.test.ts packages/core/tests/password-field.test.ts packages/core/tests/bearer-header.test.ts packages/core/tests/session-access.test.ts packages/core/tests/proto-pollution.test.ts packages/core/tests/private-field-oracle.test.ts packages/core/tests/api-private-fields.test.ts packages/core/tests/api-external-guards.test.ts packages/core/tests/include-pipeline-guard.test.ts packages/core/tests/audit-redact.test.ts packages/core/tests/redaction-camelcase.test.ts packages/core/tests/socket-guard.test.ts packages/core/tests/upload-filename-safety.test.ts packages/core/tests/guardrails-input-turns.test.ts packages/core/tests/agent-guardrails-native.test.ts packages/core/tests/client-ip.test.ts packages/core/tests/health.test.ts packages/core/tests/metrics-cluster.test.ts",
+    "changeset": "changeset",
+    "version": "changeset version",
+    "release": "bun scripts/release.ts",
+    "release:dry": "bun scripts/release.ts --dry-run"
+  },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@changesets/cli": "^3.2.0",
+    "@types/bun": "^1.5.0"
   },
   "peerDependencies": {
     "typescript": "^5"

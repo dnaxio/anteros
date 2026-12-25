@@ -4,7 +4,7 @@ import { useRest } from "../database/rest";
 import { formatConfig, cfg } from "../server/config";
 import { syncTenants } from "../database/tenant";
 import { syncCollections } from "../database/collection";
-import { resolve } from "../utils/crypto";
+import { resolve, useAsymCrypt } from "../utils/crypto";
 import { decryptFields } from "../database/field.crypto";
 
 const TENANT = "enc-test";
@@ -233,5 +233,28 @@ describe("field-level encryption — AAD and path hardening (#44)", () => {
         await expect(
             rest.updateOne("patients", doc._id, { $set: { "ssn.x": "plain" } as any }),
         ).rejects.toThrow(/ENCRYPTED_FIELD_OPERATOR|sub-path/);
+    });
+});
+
+describe("field-level encryption — asymmetric mode (RSA-OAEP)", () => {
+    it("encrypts with the field AAD in the right slot and decryptFields round-trips", async () => {
+        (cfg.server as any).encryption = undefined; // a fresh pair, outside any configured mode
+        const priv = await useAsymCrypt().exportPrivateKey();
+        (cfg.server as any).encryption = { mode: "asymmetric", privateKey: priv };
+        try {
+            // `encrypt(data, aad)` must not land the AAD in the asymmetric `publicKey` slot
+            const doc: any = await rest.insertOne("patients", { name: "Asym", ssn: "999-99-9999" });
+            expect(doc.ssn).toBe("999-99-9999");
+
+            const raw = await rest.db.collection("patients").findOne({ _id: new ObjectId(doc._id) });
+            expect(raw!.ssn).not.toBe("999-99-9999");
+            expect(typeof raw!.ssn).toBe("string");
+
+            const col = (cfg as any).collections[0];
+            const out = await decryptFields(col, raw);
+            expect(out.ssn).toBe("999-99-9999");
+        } finally {
+            (cfg.server as any).encryption = { mode: "symmetric", secret: "field-enc-secret" };
+        }
     });
 });

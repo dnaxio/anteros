@@ -2,7 +2,7 @@ import { DuckdbQuackInstance, DuckdbQuackServer, DuckdbTable, DuckdbQuackError, 
 import { DuckdbQuackPool } from "./lib/pool";
 
 export { DuckdbQuackInstance, DuckdbQuackServer, DuckdbQuackPool, DuckdbTable, DuckdbQuackError, DEFAULT_COLUMNS, DEFAULT_PORT, formatTimestamp };
-export type { DuckdbQuackPoolOptions } from "./lib/pool";
+export type { DuckdbQuackPoolOptions, DuckdbQuackPoolBorrowOptions } from "./lib/pool";
 
 export type {
     DuckdbBackupFormat,

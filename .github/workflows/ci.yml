@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: core — typecheck + tests
+    runs-on: ubuntu-latest
+    services:
+      # The suite talks to a real MongoDB on localhost:27017 (no replica set needed —
+      # the change-stream tests detect a standalone server and skip themselves).
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        # Per-package tsconfig: the root one does not carry the decorator flags.
+        run: bunx tsc --noEmit -p packages/core/tsconfig.json
+      - name: Tests
+        # From the repository root — the fixtures are resolved relative to it.
+        run: bun test packages/core/tests
+
+  sdk:
+    name: sdk — tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Tests
+        run: bun test packages/sdk/tests

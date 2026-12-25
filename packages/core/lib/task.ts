@@ -46,7 +46,7 @@ const registry = new Map<string, Entry>();
 const armed = new Map<string, Armed>();
 /** One change stream per tenant, when the server supports them. */
 const watchers = new Map<string, { stream: any | null }>();
-/** Dedicated clients for the change streams — the tenant's own has a `timeoutMS`. */
+/** Dedicated clients for the change streams — a long-lived cursor must not inherit the tenant's socket timeout. */
 const watchClients = new Map<string, MongoClient>();
 /** Keys running right now in this process (a manual run must not overlap a cron). */
 const running = new Set<string>();
@@ -278,17 +278,16 @@ async function handleChange(tenant: Tenant, event: any): Promise<void> {
 /**
  * Watch `_tasks_` so an enabled/schedule change takes effect without a restart.
  *
- * The tenant's client is opened with `timeoutMS` (a request timeout): a change
- * stream is a long-lived cursor, which that option aborts. A **dedicated client**
- * — same URI and options, minus the timeouts — keeps the cursor open; a resume
- * token makes a reconnect resume where it stopped instead of starting at now.
+ * A change stream is a long-lived cursor: a socket timeout on the tenant's client
+ * (`socketTimeoutMS`) would cut it. A **dedicated client** — same URI and options,
+ * minus the socket timeout — keeps the cursor open; a resume token makes a
+ * reconnect resume where it stopped instead of starting at now.
  */
 async function watch(tenant: Tenant): Promise<void> {
     const collection = tenant.tasks?.collection ?? DEFAULT_COLLECTION;
     let client: MongoClient;
     try {
         const options: any = { ...(tenant.database.options ?? {}) };
-        delete options.timeoutMS;
         delete options.socketTimeoutMS;
         client = new MongoClient(tenant.database.uri, options);
         await client.connect();

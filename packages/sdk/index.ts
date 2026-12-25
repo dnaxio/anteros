@@ -28,6 +28,7 @@ export type {
     FindOptions,
     LookupOptions,
     PublicConfig,
+    RequestCredentials,
     RestClientOptions,
     RestQueryOptions,
     RestRequestOptions,

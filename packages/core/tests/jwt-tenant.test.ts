@@ -123,6 +123,56 @@ describe("JWT — tenant claim (#35)", () => {
     });
 });
 
+describe("JWT — tenant claim required by default (#65)", () => {
+    it("refuses a claim-less token on a tenant-scoped collection route", async () => {
+        delete (cfg.server.jwt as any).requireTenantClaim; // default — no option set
+        const legacy = await jwt.sign({ sub: "legacy" });
+
+        const res = await withToken(`/api/${TA}/collections/users/find`, legacy, "POST");
+        expect(res.status).toBe(401);
+        expect(((await res.json()) as any).code).toBe("TENANT_CLAIM_REQUIRED");
+
+        // …the same claim-less token on another tenant's path: refused the same way
+        // (before the fix it answered 200 on every tenant)
+        const other = await withToken(`/api/${TB}/collections/users/find`, legacy, "POST");
+        expect(other.status).toBe(401);
+        expect(((await other.json()) as any).code).toBe("TENANT_CLAIM_REQUIRED");
+    });
+
+    it("accepts the login token (it carries the tenant claim)", async () => {
+        const { token } = await login(TA);
+        const res = await withToken(`/api/${TA}/collections/users/find`, token, "POST");
+        expect(res.status).toBe(200);
+    });
+
+    it("does not refuse a claim-less token on a non-tenant path (/health)", async () => {
+        const legacy = await jwt.sign({ sub: "legacy" });
+        const res = await fetch(`${url}/health`, { headers: { Authorization: `Bearer ${legacy}` } });
+        expect(res.status).toBe(200);
+    });
+
+    it("stays reachable for login with a claim-less token (it replaces the token)", async () => {
+        const legacy = await jwt.sign({ sub: "legacy" });
+        const res = await fetch(`${url}/api/${TA}/collections/users/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${legacy}` },
+            body: JSON.stringify({ payload: { email: "u@test" } }),
+        });
+        expect(res.status).toBe(200);
+    });
+
+    it("accepts a claim-less token again when `requireTenantClaim: false` is set", async () => {
+        cfg.server = { ...cfg.server, jwt: { ...cfg.server.jwt, requireTenantClaim: false } };
+        try {
+            const legacy = await jwt.sign({ sub: "legacy" });
+            const res = await withToken(`/api/${TA}/collections/users/find`, legacy, "POST");
+            expect(res.status).toBe(200);
+        } finally {
+            delete (cfg.server.jwt as any).requireTenantClaim;
+        }
+    });
+});
+
 describe("cookies — safe defaults and matching deletion (#48)", () => {
     const cookiesOf = (res: Response): string => {
         const list = typeof (res.headers as any).getSetCookie === "function"

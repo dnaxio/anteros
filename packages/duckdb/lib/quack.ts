@@ -228,7 +228,7 @@ class DuckdbQuackInstance {
     /** When the instance opened — the uptime `stats()` reports. */
     #openedAt: number | null = null;
     /** Counters behind `stats()` — cheap integers, never reset by a query. */
-    #stats = { queries: 0, errors: 0, rows: 0, written: 0, reconnects: 0 };
+    #stats = { queries: 0, errors: 0, rows: 0, written: 0, reconnects: 0, retries: 0 };
     /** The first queued write that failed — `flush()` surfaces it once. */
     #writeError: DuckdbQuackError | null = null;
     /** Tables known to exist — skips the existence check on ingest. */
@@ -1409,6 +1409,10 @@ class DuckdbQuackInstance {
             // statement with `'always'`, never with `false`.
             if (!this.#shouldReattachAfter(err, sql)) throw err;
             await this.reattach();
+            // The failed attempt was already counted: one logical call is one query,
+            // and the retry is what `stats.retries` records.
+            this.#stats.queries -= 1;
+            this.#stats.retries += 1;
             return this.#execute(sql, values);
         }
     }
@@ -1426,9 +1430,15 @@ class DuckdbQuackInstance {
      * Each batch is a wire chunk: `rows` hold **native** values (a `BIGINT` is a
      * `bigint`, a `TIMESTAMP` a `DuckDBTimestampValue`), not the JSON form `exec`
      * returns. On an attached instance the statement still runs **on the server**
-     * (`quack_query_by_name`); only the result is consumed in chunks. Break out of
-     * the loop — or abort through `options.signal` — and the native result is
-     * closed, releasing the connection.
+     * (`quack_query_by_name`); only the result is consumed in chunks. With `values`
+     * it runs in the client engine instead — the same routing as `exec`.
+     * Break out of the loop — or abort through `options.signal` — and the native
+     * result is closed, releasing the connection.
+     *
+     * A restarted server invalidates the attachment: as for `exec`, the statement is
+     * retried once after an automatic `reattach()` (subject to `autoReattach`),
+     * because it fails before a single row was read. A failure **mid-stream**, once
+     * rows have been yielded, is not retried — it surfaces with its `code`.
      */
     async *stream(sql: string, options: DuckdbStreamOptions = {}): AsyncGenerator<DuckdbBatch> {
         if (typeof sql !== "string" || !sql.trim()) {
@@ -1439,14 +1449,33 @@ class DuckdbQuackInstance {
         }
 
         await this.connect();
-        const { connection } = await this.raw();
+        const prefix = this.#options.url !== undefined && options.values === undefined
+            ? "DuckDB (server):"
+            : "DuckDB:";
         this.#stats.queries += 1;
 
-        // The same routing as `exec` (text on the server, engine in process), but
-        // through the streaming API: one FETCH at a time instead of one array.
-        const result = this.#options.url !== undefined
-            ? await connection.stream("SELECT * FROM quack_query_by_name($1, $2)", [this.alias, sql])
-            : await connection.stream(sql);
+        // Opening the stream is where a restart shows up — the server rejects the
+        // statement before any row is read — so the rule of `exec` applies: re-attach
+        // once and open it again.
+        let result: Awaited<ReturnType<DuckDBConnection["stream"]>>;
+        try {
+            result = await this.#openStream(sql, options.values);
+        } catch (err: any) {
+            this.#stats.errors += 1;
+            const failure = wrapEngineError(prefix, err);
+            if (!this.#shouldReattachAfter(failure, sql)) throw failure;
+            await this.reattach();
+            if (options.signal?.aborted) {
+                throw new DuckdbQuackError("The stream was aborted before it started", "DUCKDB_STREAM_ABORTED");
+            }
+            this.#stats.retries += 1;
+            try {
+                result = await this.#openStream(sql, options.values);
+            } catch (retryErr: any) {
+                this.#stats.errors += 1;
+                throw wrapEngineError(prefix, retryErr);
+            }
+        }
 
         const columns = result.columnNames();
         const types = result.columnTypes().map((type) => String(type));
@@ -1471,13 +1500,32 @@ class DuckdbQuackInstance {
             if (options.signal?.aborted) {
                 throw new DuckdbQuackError("The stream was aborted", "DUCKDB_STREAM_ABORTED", err);
             }
-            throw wrapEngineError("DuckDB:", err);
+            throw wrapEngineError(prefix, err);
         } finally {
             options.signal?.removeEventListener("abort", onAbort);
             try {
                 result.closeSync();
             } catch { /* already closed */ }
         }
+    }
+
+    /**
+     * Open the native result of one statement — the routing of `exec`: text goes to
+     * the server, values force the client engine (Quack 2.0 cannot carry parameters
+     * to an attached catalog), where they are inlined as escaped literals first.
+     */
+    async #openStream(
+        sql: string,
+        values?: any[] | Record<string, any>,
+    ): Promise<Awaited<ReturnType<DuckDBConnection["stream"]>>> {
+        const { connection } = await this.raw();
+        if (this.#options.url !== undefined) {
+            if (values === undefined) {
+                return connection.stream("SELECT * FROM quack_query_by_name($1, $2)", [this.alias, sql]);
+            }
+            return connection.stream(inlineParameters(sql, values));
+        }
+        return connection.stream(sql, values);
     }
 
     /** One execution on the right engine — `exec` retries it once after a re-attach. */
@@ -2525,6 +2573,8 @@ class DuckdbQuackServer {
     #afterStartTimer: ReturnType<typeof setTimeout> | null = null;
     /** The scheduled backup timer (`options.backup`), while armed. */
     #backupTimer: ReturnType<typeof setInterval> | null = null;
+    /** The `Bun.cron` job when `backup.every` is a cron expression, while armed. */
+    #backupCron: { stop: () => void; unref?: () => void } | null = null;
     /** The scheduled snapshot in flight — `stop()` waits for it. */
     #backupRun: Promise<void> | null = null;
     /** Whether a snapshot is running — a tick is skipped meanwhile. */
@@ -2607,7 +2657,7 @@ class DuckdbQuackServer {
             // Validate at declaration, not on the first tick at 3 a.m. — and a
             // `file` backup without a `dbPath` is refused here rather than then.
             backupSettings(options.backup, options.dbPath, "DUCKDB_BACKUP_INVALID");
-            if (options.backup.every !== undefined) backupIntervalMs(options.backup.every);
+            if (options.backup.every !== undefined) backupSchedule(options.backup.every);
         }
 
         this.#options = options;
@@ -2963,12 +3013,13 @@ class DuckdbQuackServer {
 
     /**
      * Arm `options.backup`: one snapshot right away when `onStart`, then one every
-     * `every`. The timer is unref'd — a backup never keeps the process alive.
+     * `every` — an interval (`setInterval`) or a cron expression (`Bun.cron`). The
+     * timer/job is unref'd — a backup never keeps the process alive.
      */
     #startBackupSchedule(): void {
         const schedule = this.#options.backup;
-        if (!schedule || this.#backupTimer) return;
-        const everyMs = backupIntervalMs(schedule.every ?? DEFAULT_BACKUP_EVERY);
+        if (!schedule || this.#backupTimer || this.#backupCron) return;
+        const every = backupSchedule(schedule.every ?? DEFAULT_BACKUP_EVERY);
 
         const tick = (): void => {
             const run = this.#runScheduledBackup();
@@ -2978,16 +3029,26 @@ class DuckdbQuackServer {
             });
         };
 
-        this.#backupTimer = setInterval(tick, everyMs);
-        this.#backupTimer.unref?.();
+        if (every.kind === "cron") {
+            this.#backupCron = cronJob(every.expression, tick);
+            this.#backupCron.unref?.();
+        } else {
+            this.#backupTimer = setInterval(tick, every.ms);
+            this.#backupTimer.unref?.();
+        }
         if (schedule.onStart) tick();
     }
 
     /** Disarm the scheduled backup — `stop()` then waits for the one in flight. */
     #stopBackupSchedule(): void {
-        if (!this.#backupTimer) return;
-        clearInterval(this.#backupTimer);
-        this.#backupTimer = null;
+        if (this.#backupTimer) {
+            clearInterval(this.#backupTimer);
+            this.#backupTimer = null;
+        }
+        if (this.#backupCron) {
+            this.#backupCron.stop();
+            this.#backupCron = null;
+        }
     }
 
     /** The readiness listener — `GET /` (and `/health`) answers 200 or 503. */
@@ -3832,13 +3893,21 @@ function inlineParameters(sql: string, values: any[] | Record<string, any>): str
     let out = "";
     let index = 0;
 
-    const copyQuoted = (quote: string) => {
+    const copyQuoted = (quote: string, backslashEscapes = false) => {
         out += quote;
         index++;
         while (index < sql.length) {
             const ch = sql[index]!;
             out += ch;
             index++;
+            if (backslashEscapes && ch === "\\") {
+                // `E'…'`: the backslash escapes the next character, quote included.
+                if (index < sql.length) {
+                    out += sql[index];
+                    index++;
+                }
+                continue;
+            }
             if (ch === quote) {
                 // A doubled quote is an escaped one, not the end.
                 if (sql[index] === quote) {
@@ -3855,7 +3924,13 @@ function inlineParameters(sql: string, values: any[] | Record<string, any>): str
         const ch = sql[index]!;
 
         if (ch === "'" || ch === '"') {
-            copyQuoted(ch);
+            // `E'…'` is PostgreSQL's escape string: a backslash escapes the next
+            // character, so `E'it\'s'` does not end at the second quote.
+            const escapeString = ch === "'"
+                && index > 0
+                && (sql[index - 1] === "E" || sql[index - 1] === "e")
+                && (index < 2 || !/[A-Za-z0-9_$]/.test(sql[index - 2]!));
+            copyQuoted(ch, escapeString);
             continue;
         }
 
@@ -3868,15 +3943,23 @@ function inlineParameters(sql: string, values: any[] | Record<string, any>): str
         }
 
         if (ch === "/" && sql[index + 1] === "*") {
+            // Block comments nest in DuckDB: `/* a /* b */ c */` is one comment.
+            let depth = 1;
             out += "/*";
             index += 2;
-            while (index < sql.length && !(sql[index] === "*" && sql[index + 1] === "/")) {
-                out += sql[index];
-                index++;
-            }
-            if (index < sql.length) {
-                out += "*/";
-                index += 2;
+            while (index < sql.length && depth > 0) {
+                if (sql[index] === "/" && sql[index + 1] === "*") {
+                    depth += 1;
+                    out += "/*";
+                    index += 2;
+                } else if (sql[index] === "*" && sql[index + 1] === "/") {
+                    depth -= 1;
+                    out += "*/";
+                    index += 2;
+                } else {
+                    out += sql[index];
+                    index++;
+                }
             }
             continue;
         }
@@ -4058,22 +4141,60 @@ function backupSettings(
     return { directory, format, keep };
 }
 
-/** `every` → milliseconds; a number is already milliseconds. */
-function backupIntervalMs(value: unknown): number {
+type BackupSchedule =
+    | { kind: "interval"; ms: number }
+    | { kind: "cron"; expression: string };
+
+/** A 5-field cron expression (or an alias like `@daily`) starts with a digit, `*`, `?` or `@`. */
+const CRON_HINT = /^[\d*?@]/;
+
+/**
+ * `every` → an interval (number of ms, or a duration string like `'15m'`) or a
+ * 5-field cron expression (`'0 0 * * 0'`). Validated eagerly so a typo fails at
+ * construction, not at the first scheduled tick.
+ */
+function backupSchedule(value: unknown): BackupSchedule {
     if (typeof value === "number") {
-        if (Number.isFinite(value) && value > 0) return Math.trunc(value);
-    } else {
-        try {
-            // The same duration grammar as `retention()` — '15m', '1h', '24h'.
-            const ms = retentionMs(value);
-            if (ms > 0) return ms;
-        } catch {
-            // Fall through to the one refusal, with the backup's own code.
+        if (Number.isFinite(value) && value > 0) return { kind: "interval", ms: Math.trunc(value) };
+    } else if (typeof value === "string") {
+        const text = value.trim();
+        if (text) {
+            try {
+                // The same duration grammar as `retention()` — '15m', '1h', '24h'.
+                const ms = retentionMs(text);
+                if (ms > 0) return { kind: "interval", ms };
+            } catch {
+                // Not a duration — a cron expression is tried below.
+            }
+            if (CRON_HINT.test(text)) {
+                // Validate by scheduling a no-op and stopping it at once: Bun.cron is
+                // the authority on its own syntax (five fields, no seconds).
+                const job = cronJob(text, () => { });
+                job.stop();
+                return { kind: "cron", expression: text };
+            }
         }
     }
     throw backupInvalid(
-        `\`backup.every\` must be a positive duration ('15m', '1h') or a number of milliseconds — got ${JSON.stringify(value)}`,
+        `\`backup.every\` must be a positive duration ('15m', '1h'), a number of milliseconds, or a 5-field cron expression ('0 0 * * 0') — got ${JSON.stringify(value)}`,
     );
+}
+
+/** Schedule `fn` with `Bun.cron` — the 5-field expression in the process's local time. */
+function cronJob(expression: string, fn: () => void): { stop: () => void; unref?: () => void } {
+    const cron = (globalThis as any).Bun?.cron;
+    if (typeof cron !== "function") {
+        throw backupInvalid(
+            "`backup.every` as a cron expression needs `Bun.cron` (Bun runtime) — use a duration ('15m', '1h') instead",
+        );
+    }
+    try {
+        return cron(expression, fn);
+    } catch (err: any) {
+        throw backupInvalid(
+            `\`backup.every\` is not a valid cron expression — ${firstLine(err?.message ?? err)}`,
+        );
+    }
 }
 
 /** `20261101T131500Z` — the snapshot's UTC stamp (it sorts as text). */

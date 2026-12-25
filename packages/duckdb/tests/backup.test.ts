@@ -161,4 +161,60 @@ describe("@anteros/duckdb — backups", () => {
             await rm(directory, { recursive: true, force: true });
         }
     }, 60_000);
+
+    it("accepts cron expressions — a weekly schedule, an alias — and takes the onStart snapshot", async () => {
+        const directory = await mkdtemp(join(tmpdir(), "quack-backup-cron-"));
+        const backups = join(directory, "backups");
+        const expressions = ["0 0 * * 0", "0 0 * * 1", "30 2 * * *", "*/15 * * * *", "@weekly"];
+        try {
+            for (const every of expressions) {
+                const server = new DuckdbQuackServer({
+                    port: freePort(),
+                    token: "backup-token",
+                    dbPath: join(directory, "app.duckdb"),
+                    backup: { directory: backups, every, onStart: true },
+                });
+                try {
+                    await server.start();
+                    // `onStart` is asynchronous: wait briefly for the first snapshot —
+                    // its presence proves the cron job was armed (Bun.cron accepted it).
+                    let names: string[] = [];
+                    for (let attempt = 0; attempt < 100 && names.length === 0; attempt += 1) {
+                        names = await snapshots(backups).catch(() => []);
+                        if (names.length === 0) await sleep(50);
+                    }
+                    expect(names.length).toBeGreaterThanOrEqual(1);
+                    expect(names[0]).toMatch(/^app-\d{8}T\d{6}Z\.duckdb$/);
+                } finally {
+                    await server.stop();
+                }
+                await rm(backups, { recursive: true, force: true });
+            }
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
+    }, 120_000);
+
+    it("refuses an invalid schedule at construction (cron or duration)", async () => {
+        const directory = await mkdtemp(join(tmpdir(), "quack-backup-badcron-"));
+        try {
+            for (const every of ["not a cron", "0 0 * *", "0 0 * * 0 0", "15x"]) {
+                let error: unknown;
+                try {
+                    new DuckdbQuackServer({
+                        port: freePort(),
+                        token: "backup-token",
+                        dbPath: join(directory, "app.duckdb"),
+                        backup: { directory: join(directory, "backups"), every },
+                    });
+                } catch (err) {
+                    error = err;
+                }
+                expect(error).toBeInstanceOf(DuckdbQuackError);
+                expect((error as DuckdbQuackError).code).toBe("DUCKDB_BACKUP_INVALID");
+            }
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
+    }, 60_000);
 });

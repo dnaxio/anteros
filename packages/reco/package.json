@@ -8,6 +8,9 @@
   "type": "module",
   "license": "MIT",
   "private": false,
+  "publishConfig": {
+    "access": "public"
+  },
   "files": [
     "lib",
     "scripts",
@@ -29,7 +32,7 @@
     "typecheck": "bunx tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "^1.5.0"
   },
   "peerDependencies": {
     "typescript": "^6.0.3"

@@ -188,4 +188,41 @@ export {
     openObjectSchema,
     toJsonSchema,
     validateWithSchema,
+    strictSchema,
 };
+
+/**
+ * Normalize a JSON Schema for a provider's **strict** mode (OpenAI structured
+ * outputs): every object closes its shape, every property is `required`, and an
+ * optional property becomes **nullable** — strict mode has no "optional", a field
+ * is either required or absent. Unsupported annotations are dropped.
+ */
+function strictSchema(schema: any): any {
+    if (!schema || typeof schema !== "object") return schema;
+    const out: any = { ...schema };
+    delete out.default;
+    delete out.examples;
+    delete out.$schema;
+    delete out.additionalProperties;
+
+    if (out.properties && typeof out.properties === "object") {
+        const required = new Set<string>(Array.isArray(out.required) ? out.required : []);
+        const properties: Record<string, any> = {};
+        for (const [key, value] of Object.entries(out.properties)) {
+            const normalized = strictSchema(value);
+            properties[key] = required.has(key) ? normalized : { anyOf: [normalized, { type: "null" }] };
+        }
+        out.properties = properties;
+        out.required = Object.keys(properties);
+        out.additionalProperties = false;
+        if (!out.type) out.type = "object";
+    } else if (Array.isArray(out.required)) {
+        delete out.required;
+    }
+
+    if (out.items) out.items = strictSchema(out.items);
+    if (Array.isArray(out.anyOf)) out.anyOf = out.anyOf.map(strictSchema);
+    if (Array.isArray(out.oneOf)) out.oneOf = out.oneOf.map(strictSchema);
+    if (Array.isArray(out.allOf)) out.allOf = out.allOf.map(strictSchema);
+    return out;
+}

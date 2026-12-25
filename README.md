@@ -69,11 +69,12 @@ bun run index.ts
 | Package | What it is |
 | --- | --- |
 | `@anteros/core` | The framework: server, collections, services, routes, hooks, scripts, workflows, agents |
-| `@anteros/cli` | The `anteros` binary — `create`, `dev`, `doctor` |
+| `@anteros/cli` | The `anteros` binary — `create`, `dev`, `migrate`, `doctor` |
 | `@anteros/sdk` | Typed client for the HTTP API |
 | `@anteros/duckdb` | DuckDB over the Quack protocol — instance, attached client, server, the `antd` CLI, FTS, VSS, retention |
 | `@anteros/reco` | Face detection and ArcFace embeddings — InsightFace `buffalo_l` on ONNX Runtime, locally |
 | `@anteros/gateway` | Passive reverse proxy — routes `/api/<microservice>/…` to separate Anteros deployments |
+| `@anteros/mdb` | `mdb` — installs and manages MongoDB Community Edition 8.x on Debian and Ubuntu servers (install, start, stop, restart, TOML config) |
 
 Agents and their tools live under `{tenant.dir}/ai/`:
 
@@ -112,6 +113,24 @@ Per-package type checking:
 ```bash
 bunx tsc --noEmit -p packages/duckdb/tsconfig.json
 ```
+
+## Versioning and releases
+
+Anteros follows [Semantic Versioning](https://semver.org/). The packages are published together, each
+with its own version (`@anteros/core`, `@anteros/sdk`, `@anteros/cli`, `@anteros/duckdb`,
+`@anteros/gateway`, `@anteros/reco`).
+
+```bash
+bun run changeset      # describe a change → .changeset/<name>.md (patch | minor | major)
+bun run version        # consume the changesets — bump packages, update internal dependencies
+bun run release        # publish what is not on npm yet (idempotent)
+bun run release:dry    # show what would be published
+```
+
+Pushing a `v<version>` tag runs `.github/workflows/release.yml`: it checks the tag matches
+`@anteros/core`'s version, runs the typecheck and the suite, publishes the six packages in dependency
+order and creates the GitHub release. Release notes live in the
+[changelog](./docd/content/docs/08.changelog/01.changelog.md).
 
 ## License
 

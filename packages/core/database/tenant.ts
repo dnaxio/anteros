@@ -11,7 +11,10 @@ async function syncTenants() {
             database: {
                     uri: tenant.database.uri,
                     options: {
-                        timeoutMS: 2000,
+                        // No client-side `timeoutMS`: the driver marks it deprecated and
+                        // ignores it (removed in 8.0). A tenant can still set the
+                        // supported timeouts (`serverSelectionTimeoutMS`, `socketTimeoutMS`,
+                        // `connectTimeoutMS`) through `tenant.database.options`.
                         ...tenant.database.options,
                     },
                 }

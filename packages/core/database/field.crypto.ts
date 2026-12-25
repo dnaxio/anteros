@@ -18,9 +18,36 @@ import type { Collection } from "../types/collection";
  * on ciphertext (don't use them as query/order keys).
  */
 
-async function getCipher() {
+/**
+ * Both crypt implementations share `decrypt`, but their `encrypt` differs:
+ * symmetric is `encrypt(data, aad?)`, asymmetric is `encrypt(data, publicKey?, aad?)`.
+ * This module only ever addresses the field's **AAD** — never a public key — so the
+ * cipher is normalised here: calling the union directly passed the AAD into the
+ * `publicKey` slot in asymmetric mode (the type error that stood at this call site).
+ */
+type FieldCipher = {
+    encrypt(data: string | object, aad?: string): Promise<string>;
+    decrypt<T = string>(cipher: string | object, parseJson?: boolean, fieldsOrAad?: string | string[]): Promise<T>;
+};
+
+async function getCipher(): Promise<FieldCipher> {
     const { resolve } = await import("../utils/crypto");
-    return resolve();
+    const cipher = resolve();
+    if (cfg.server.encryption?.mode === "asymmetric") {
+        const asym = cipher as {
+            encrypt(data: string | object, publicKey?: CryptoKey, aad?: string): Promise<string>;
+            decrypt: FieldCipher["decrypt"];
+        };
+        return {
+            encrypt: (data, aad) => asym.encrypt(data, undefined, aad),
+            decrypt: (value, parseJson, fieldsOrAad) => asym.decrypt(value, parseJson, fieldsOrAad),
+        };
+    }
+    const sym = cipher as FieldCipher;
+    return {
+        encrypt: (data, aad) => sym.encrypt(data, aad),
+        decrypt: (value, parseJson, fieldsOrAad) => sym.decrypt(value, parseJson, fieldsOrAad),
+    };
 }
 
 type PathField = { name: string; paths: string[] };

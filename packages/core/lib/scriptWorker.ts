@@ -65,6 +65,7 @@ async function main() {
         await asyncContextStorage.run(new Map(), async () => {
             requestCtxStorage.set('trace', { id: crypto.randomUUID() });
             requestCtxStorage.set('internal', true);
+            requestCtxStorage.set('tenant_id', tenant.id);
             await script.exec({ rest, progress, tenant, agents: createAgents(tenant.id, rest), api: createApi(rest) });
         });
         process.send?.({ type: 'done' });

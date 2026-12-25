@@ -19,7 +19,16 @@ import { basename } from 'node:path';
 import { handleUpload, handleServe, handleDelete, type FileResult } from "../lib/files";
 import { getVarsDefinition } from "../database/vars";
 import { endpoints, patterns } from "../lib/endpoints";
-import { getAccessToken, errorResponse, evaluateAccess } from "./access";
+import { getAccessToken, errorResponse, evaluateAccess, evaluateSessionAccess } from "./access";
+import { revokeToken } from "../lib/tokenRevocation";
+import {
+    loginLockoutConfig,
+    loginIdentifierFromPayload,
+    checkLoginLock,
+    recordLoginFailure,
+    clearLoginAttempts,
+} from "../lib/loginLockout";
+import { logger } from "../utils/logger";
 
 // Every surface hangs off `/api/:tenant_id` — the patterns live in `lib/endpoints.ts`,
 // next to the builders a client (and the SDK) uses, so a path is written once.
@@ -62,6 +71,22 @@ function stripReadOnlyUpdate(col: any, body: any) {
 }
 
 /**
+ * `type: "password"` is private by nature (#70): its value is a hash, so it is
+ * masked in responses (and refused in filters) even when the collection did not
+ * list it in `api.privateFields`.
+ */
+function passwordFieldNames(col: any): string[] {
+    return (col?.fields ?? [])
+        .filter((f: any) => f?.type === "password" && typeof f?.name === "string")
+        .map((f: any) => f.name);
+}
+
+/** The response-masking keys of a collection: its `api.privateFields` + its password fields. */
+function privateFieldKeys(col: any): (string | RegExp)[] {
+    return [...(col?.api?.privateFields ?? []), ...passwordFieldNames(col)];
+}
+
+/**
  * The collections a request pulls documents **into** its response — an `$include`
  * on `find`/`findOne`, a `$lookup` / `$graphLookup` anywhere in an `aggregate`
  * pipeline (`$facet` branches and nested lookups included).
@@ -75,23 +100,13 @@ function embeddedPrivateFields(col: any, body: any): Array<{ path: string[]; key
     const found: Array<{ path: string[]; keys: (string | RegExp)[] }> = [];
 
     const keysOf = (slug: string): (string | RegExp)[] =>
-        (cfg.collections?.find((c) => c.slug === slug && c._tenant_ === col._tenant_)?.api?.privateFields) ?? [];
+        privateFieldKeys(cfg.collections?.find((c) => c.slug === slug && c._tenant_ === col._tenant_));
 
     const push = (slug: string, path?: string) => {
         if (!path) return;
         const keys = keysOf(slug);
         if (keys.length) found.push({ path: path.split('.'), keys });
     };
-
-    // find / findOne — `$include`
-    for (const inc of body?.params?.$include ?? []) {
-        if (typeof inc === 'string') {
-            const field = col.fields?.find((f: any) => f.name === inc);
-            if (field?.relation?.to) push(field.relation.to, inc);
-        } else if (inc?.from) {
-            push(inc.from, inc.as || inc.localField);
-        }
-    }
 
     // aggregate — every `$lookup` / `$graphLookup`, nested ones included
     const walk = (stages: any, prefix: string) => {
@@ -109,6 +124,19 @@ function embeddedPrivateFields(col: any, body: any): Array<{ path: string[]; key
             }
         }
     };
+
+    // find / findOne — `$include` (a nested `$lookup` inside its pipeline lands under the alias)
+    for (const inc of body?.params?.$include ?? []) {
+        if (typeof inc === 'string') {
+            const field = col.fields?.find((f: any) => f.name === inc);
+            if (field?.relation?.to) push(field.relation.to, inc);
+        } else if (inc?.from) {
+            const path = inc.as || inc.localField;
+            push(inc.from, path);
+            walk(inc.pipeline, path);
+        }
+    }
+
     walk(body?.pipeline, '');
 
     return found;
@@ -190,12 +218,18 @@ function assertOperatorUpdate(update: unknown, col: any): void {
     if (!update || typeof update !== "object" || Array.isArray(update)) {
         throw new AppError("`update` must be a MongoDB update document", { status: 400, code: "INVALID_UPDATE" });
     }
+    // A key path through `__proto__` / `constructor` / `prototype` would write on
+    // Object.prototype when unflattened (dot-notation `$set`) — refuse it up front.
+    const unsafe = func.findUnsafeKey(update);
+    if (unsafe) {
+        throw new AppError(`Unsafe field key '${unsafe}'`, { status: 400, code: "UNSAFE_FIELD_KEY" });
+    }
     const operators = Object.keys(update);
     if (!operators.length || !operators.every((operator) => CLIENT_UPDATE_OPERATORS.has(operator))) {
         throw new AppError("`update` must only use supported MongoDB update operators", { status: 400, code: "INVALID_UPDATE" });
     }
 
-    const readOnly = (col?.api?.readOnlyFields ?? []).map((field: string | RegExp) =>
+    const readOnly: ((name: string) => boolean)[] = (col?.api?.readOnlyFields ?? []).map((field: string | RegExp) =>
         typeof field === "string" ? (name: string) => name === field : (name: string) => field.test(name),
     );
     const required = new Set((col?.fields ?? []).filter((field: any) => field.required).map((field: any) => field.name));
@@ -216,9 +250,9 @@ function assertOperatorUpdate(update: unknown, col: any): void {
 
 type PrivateMatcher = (name: string) => boolean;
 
-/** `privateFields` (`string` | `RegExp`) as name matchers. */
+/** `privateFields` (`string` | `RegExp`) as name matchers — password fields included (#70). */
 function privateMatchers(col: any): PrivateMatcher[] {
-    return (col?.api?.privateFields ?? []).map((field: string | RegExp) =>
+    return privateFieldKeys(col).map((field: string | RegExp) =>
         typeof field === "string"
             ? (name: string) => name === field
             : (name: string) => {
@@ -234,31 +268,36 @@ function collectJoinAliases(col: any, action: string, body: any): Array<{ alias:
     const targetMatchers = (slug: string) =>
         privateMatchers(cfg.collections?.find((c) => c.slug === slug && c._tenant_ === col._tenant_));
 
+    const walk = (stages: any, prefix = ""): void => {
+        if (!Array.isArray(stages)) return;
+        for (const stage of stages) {
+            if (!stage || typeof stage !== "object") continue;
+            const lookup = stage.$lookup ?? stage.$graphLookup;
+            if (lookup?.from && typeof lookup.as === "string") {
+                const alias = prefix ? `${prefix}.${lookup.as}` : lookup.as;
+                joins.push({ alias, from: lookup.from, matchers: targetMatchers(lookup.from) });
+                if (lookup.pipeline) walk(lookup.pipeline, alias);
+            }
+            if (stage.$facet && typeof stage.$facet === "object") {
+                for (const branch of Object.values(stage.$facet)) walk(branch, prefix);
+            }
+        }
+    };
+
     if (action === "find" || action === "findOne") {
         for (const inc of body?.params?.$include ?? []) {
             if (typeof inc === "string") {
                 const field = col.fields?.find((f: any) => f.name === inc);
                 if (field?.relation?.to) joins.push({ alias: inc, from: field.relation.to, matchers: targetMatchers(field.relation.to) });
             } else if (inc?.from) {
-                joins.push({ alias: inc.as || inc.localField, from: inc.from, matchers: targetMatchers(inc.from) });
+                const alias = inc.as || inc.localField;
+                joins.push({ alias, from: inc.from, matchers: targetMatchers(inc.from) });
+                // a `$lookup` nested inside the `$include` pipeline joins another collection too
+                if (inc.pipeline) walk(inc.pipeline, alias);
             }
         }
     }
 
-    const walk = (stages: any): void => {
-        if (!Array.isArray(stages)) return;
-        for (const stage of stages) {
-            if (!stage || typeof stage !== "object") continue;
-            const lookup = stage.$lookup ?? stage.$graphLookup;
-            if (lookup?.from && typeof lookup.as === "string") {
-                joins.push({ alias: lookup.as, from: lookup.from, matchers: targetMatchers(lookup.from) });
-            }
-            if (lookup?.pipeline) walk(lookup.pipeline);
-            if (stage.$facet && typeof stage.$facet === "object") {
-                for (const branch of Object.values(stage.$facet)) walk(branch);
-            }
-        }
-    };
     walk(body?.pipeline);
     return joins;
 }
@@ -330,8 +369,13 @@ function assertNoPrivateFieldAliasing(col: any, action: string, body: any): void
         const segments = path.split(".");
         const head = segments[0] ?? "";
         if (own.some((match) => match(head))) return true;
-        const join = joins.find((candidate) => candidate.alias === head);
-        return !!join && segments.length > 1 && join.matchers.some((match) => match(segments[1]!));
+        for (const join of joins) {
+            const aliasParts = join.alias.split(".");
+            if (aliasParts.length >= segments.length) continue;
+            if (!aliasParts.every((part, i) => part === segments[i])) continue;
+            if (join.matchers.some((match) => match(segments[aliasParts.length]!))) return true;
+        }
+        return false;
     };
 
     const walk = (node: any): void => {
@@ -356,7 +400,39 @@ function assertNoPrivateFieldAliasing(col: any, action: string, body: any): void
         }
     };
 
-    walk(action === "aggregate" ? body?.pipeline : body?.params);
+    // A filter key that names a private field is an oracle: matching on
+    // `{ password: { $regex: '^a' } }` answers yes/no about the hidden value.
+    // Own fields are matched by name at any depth of the path (`profile.password`).
+    const refersPrivate = (key: string): boolean => {
+        if (isPrivatePath(key)) return true;
+        return key.split(".").some((segment) => own.some((match) => match(segment)));
+    };
+    const checkFilterKeys = (node: any): void => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+            for (const item of node) checkFilterKeys(item);
+            return;
+        }
+        for (const [key, value] of Object.entries(node)) {
+            if (!key.startsWith("$") && refersPrivate(key)) fail();
+            checkFilterKeys(value);
+        }
+    };
+
+    const walkWithFilters = (node: any): void => {
+        if (!node || typeof node !== "object") return walk(node);
+        if (Array.isArray(node)) {
+            for (const item of node) walkWithFilters(item);
+            return;
+        }
+        for (const [key, value] of Object.entries(node)) {
+            if (key === "$match") checkFilterKeys(value);
+            if (PRIVATE_MOVING_OPERATORS.has(key)) fail();
+            walkWithFilters(value);
+        }
+    };
+
+    walkWithFilters(action === "aggregate" ? body?.pipeline : body?.params);
 }
 
 // ─── Access control ─────────────────────────────────────────────────────────
@@ -374,17 +450,17 @@ async function checkFileAccess(
         throw new AppError('Access denied', { status: 401, code: 'ACCESS_DENIED' });
     }
 
-    const hasWildcard = access['*'] !== undefined;
-    const hasSpecific = access[operation] !== undefined;
+    // Own properties only — an inherited key (polluted prototype) is not a rule.
+    const wildcard = Object.hasOwn(access, '*') ? access['*'] : undefined;
+    const specific = Object.hasOwn(access, operation) ? access[operation] : undefined;
+    const hasWildcard = wildcard !== undefined;
+    const hasSpecific = specific !== undefined;
 
     if (!hasWildcard && !hasSpecific) {
         throw new AppError('Access denied', { status: 401, code: 'ACCESS_DENIED' });
     }
 
-    const rule = hasSpecific ? access[operation] : access['*'];
-    if (rule === undefined) {
-        throw new AppError('Access denied', { status: 401, code: 'ACCESS_DENIED' });
-    }
+    const rule = hasSpecific ? specific : wildcard;
 
     // Boolean `true` → allow without requiring a token
     if (typeof rule === 'boolean') {
@@ -455,7 +531,7 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
         status: 'success' | 'error';
         input?: any;
         result?: any;
-        error?: { message: string; code: string } | null;
+        error?: { message: string; code: string; attempts?: number } | null;
         duration: number;
         transaction?: boolean;
         token?: { decoded: any; value: any; provided: boolean; expired: boolean };
@@ -529,7 +605,7 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
             }
 
             const fieldOrder = ['_id', ...col.fields.map(f => f.name)];
-            const privateFields = col.api?.privateFields || [];
+            const privateFields = privateFieldKeys(col);
             const accessToken = getAccessToken(c);
 
             rest = new useRest({ internal: false, tenant_id, useHook: true });
@@ -538,6 +614,8 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
             if (action === 'logout') {
                 const logStart = Date.now();
                 try {
+                    // #02 — an explicit `access.logout` rule is honoured (the wildcard `*` is not)
+                    await evaluateSessionAccess(col?.api?.access as any, 'logout', rest, 'Action', c, { collection, tenant: tenant_id, body });
                     if (!col?.api?.auth?.enabled) throw new AppError('Auth is not enabled', { status: 400, code: 'AUTH_NOT_ENABLED' });
                     if (!col?.api?.auth?.onLogout) throw new AppError('Auth onLogout is not defined', { status: 400, code: 'AUTH_HANDLER_NOT_DEFINED' });
 
@@ -545,6 +623,19 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
                         rest, payload: body?.payload, error: fn.error, jwt: func.jwt,
                         cookies: { delete: (name: string, opts?: any) => cookie.deleteCookie(c, name, cookieDefaults(opts)) },
                     });
+
+                    // #66 — the token presented is revoked: a logout is only a logout if
+                    // the token cannot be replayed afterwards. (An invalid / expired token
+                    // has no `decoded` — nothing to record, it is refused anyway.)
+                    if (accessToken.value && accessToken.decoded) {
+                        try {
+                            await revokeToken(tenant_id, accessToken.decoded);
+                        } catch (err: any) {
+                            logger.file("warn", "logout: token revocation failed", {
+                                tenant: tenant_id, collection, error: err?.message ?? String(err),
+                            });
+                        }
+                    }
 
                     await logActivity({ rest, tenant_id, action: 'logout', collection, status: 'success', input: { payload: body?.payload }, duration: Date.now() - logStart });
                     return c.json({ message: 'Logout successful', ok: true });
@@ -557,9 +648,30 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
             // ── Login ──
             if (action === 'login') {
                 const logStart = Date.now();
+                // #67 — per-account lockout. The counter is keyed by the identifier the
+                // payload carries (not the IP), so N proxies attacking one account hit the
+                // same counter. A locked account is refused before `onLogin` runs.
+                const lock = loginLockoutConfig();
+                const loginId = lock ? loginIdentifierFromPayload(body?.payload, lock) : null;
+                let failedAttempts: number | undefined;
                 try {
                     if (!col?.api?.auth?.enabled) throw new AppError('Auth is not enabled', { status: 400, code: 'AUTH_NOT_ENABLED' });
                     if (!col?.api?.auth?.onLogin) throw new AppError('Auth onLogin is not defined', { status: 400, code: 'AUTH_HANDLER_NOT_DEFINED' });
+
+                    // #02 — an explicit `access.login` rule is honoured (the wildcard `*` is not);
+                    // checked before the lockout so a refused request is not counted as an attempt.
+                    await evaluateSessionAccess(col?.api?.access as any, 'login', rest, 'Action', c, { collection, tenant: tenant_id, body });
+
+                    if (lock && loginId) {
+                        const state = await checkLoginLock(tenant_id, collection, loginId, lock);
+                        if (state.locked) {
+                            const retryAfter = state.retryAfterSeconds ?? 1;
+                            c.header('Retry-After', String(retryAfter));
+                            throw new AppError('Too many login attempts, try again later', {
+                                status: 429, code: 'LOGIN_LOCKED',
+                            }, { retryAfter });
+                        }
+                    }
 
                     // Tenant-bound tokens (#35): the claim is signed by the framework, so a
                     // token can never open another tenant's routes.
@@ -568,14 +680,24 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
                         sign: (payload: Record<string, unknown>, options?: any) =>
                             func.jwt.sign({ ...payload, tenant: tenant_id }, options),
                     };
-                    const authResult = await col.api.auth.onLogin({
-                        rest, payload: body?.payload, error: fn.error, jwt: loginJwt,
-                        cookies: {
-                            set: (name: string, value: string, opts?: any) => cookie.setCookie(c, name, value, cookieDefaults(opts)),
-                            get: (name: string) => cookie.getCookie(c, name),
-                            delete: (name: string, opts?: any) => cookie.deleteCookie(c, name, cookieDefaults(opts)),
-                        },
-                    });
+                    let authResult;
+                    try {
+                        authResult = await col.api.auth.onLogin({
+                            rest, payload: body?.payload, error: fn.error, jwt: loginJwt,
+                            cookies: {
+                                set: (name: string, value: string, opts?: any) => cookie.setCookie(c, name, value, cookieDefaults(opts)),
+                                get: (name: string) => cookie.getCookie(c, name),
+                                delete: (name: string, opts?: any) => cookie.deleteCookie(c, name, cookieDefaults(opts)),
+                            },
+                        });
+                    } catch (err) {
+                        // a refused login counts against the account — whatever the reason
+                        if (lock && loginId) {
+                            const failed = await recordLoginFailure(tenant_id, collection, loginId, lock).catch(() => null);
+                            if (failed) failedAttempts = failed.attempts;
+                        }
+                        throw err;
+                    }
 
                     if (!authResult || typeof authResult === 'function' || !('token' in authResult)) {
                         throw new AppError('Invalid login response', { status: 401, code: 'INVALID_LOGIN' });
@@ -587,10 +709,22 @@ function initializeApi(app: Hono<{ Variables: HonoVariables }>) {
                     const { value, error } = await func.jwt.verify(authResult.token);
                     if (error) throw new AppError('Invalid token', { status: 401, code: 'INVALID_TOKEN' });
 
+                    // a successful login wipes the account's failure counter
+                    if (lock && loginId) await clearLoginAttempts(tenant_id, collection, loginId).catch(() => {});
+
                     await logActivity({ rest, tenant_id, action: 'login', collection, status: 'success', input: { payload: body?.payload }, result: { message: 'Login successful' }, duration: Date.now() - logStart, token: { decoded: value, value: null, provided: true, expired: false } });
-                    return c.json({ token: authResult.token, data: authResult.data });
+
+                    // `privateFields` is a **response** rule (#64): the login response is
+                    // produced by the collection (the documented `onLogin` returns the
+                    // user document from `rest.find`), so it gets the same masking as a
+                    // `find` — the password hash must not leave through this route.
+                    let loginData = authResult.data;
+                    if (privateFields.length > 0 && loginData !== null && typeof loginData === 'object') {
+                        loginData = func.omit(loginData, privateFields, fieldOrder);
+                    }
+                    return c.json({ token: authResult.token, data: loginData });
                 } catch (err: any) {
-                    await logActivity({ rest, tenant_id, action: 'login', collection, status: 'error', input: { payload: body?.payload }, error: { message: err?.message, code: err?.code || 'INTERNAL_API_ERROR' }, duration: Date.now() - logStart }).catch(() => {});
+                    await logActivity({ rest, tenant_id, action: 'login', collection, status: 'error', input: { payload: body?.payload }, error: { message: err?.message, code: err?.code || 'INTERNAL_API_ERROR', ...(failedAttempts !== undefined ? { attempts: failedAttempts } : {}) }, duration: Date.now() - logStart }).catch(() => {});
                     throw err;
                 }
             }

@@ -25,6 +25,11 @@ function applyIndexOptions(spec: IndexDescription, options?: Field['indexOptions
     return spec;
 }
 
+/** Identity of an index for the "already exists" checks — its key pattern. */
+function indexKeySignature(index: IndexDescription): string {
+    return JSON.stringify(Object.keys(index.key ?? {}).sort());
+}
+
 async function syncCollections() {
     try {
 
@@ -151,11 +156,35 @@ async function initializeOnDatabase(collections: Collection[]) {
 
                 }
 
+                // Declared indexes (`collection.indexes`) — compound keys, unique,
+                // sparse, TTL, partial filter. A declared index replaces a
+                // field-derived one with the same key pattern: the declaration
+                // is the decision (Mongo refuses two indexes on the same keys).
+                const specsDeclaredIndexes: IndexDescription[] = [];
+                for (const index of collection.indexes ?? []) {
+                    if (!Object.keys(index?.key ?? {}).length) {
+                        console.error(`col: ${collection.slug} — a declared index needs at least one key`);
+                        continue;
+                    }
+                    const spec: IndexDescription = { key: { ...index.key } as IndexDescription['key'] };
+                    if (index.name) spec.name = index.name;
+                    if (index.expireAfterSeconds !== undefined) spec.expireAfterSeconds = index.expireAfterSeconds;
+                    if (index.partialFilterExpression) spec.partialFilterExpression = index.partialFilterExpression;
+                    specsDeclaredIndexes.push(applyIndexOptions(spec, {
+                        unique: index.unique,
+                        sparse: index.sparse,
+                    }));
+                }
+                const declaredSignatures = new Set(specsDeclaredIndexes.map(indexKeySignature));
+                const specsIndexes = [
+                    ...specsFieldsIndexes.filter((spec) => !declaredSignatures.has(indexKeySignature(spec))),
+                    ...specsDeclaredIndexes,
+                ];
+
                 // Only create indexes that don't already exist on the database
                 // (match by name OR by key pattern — never force re-creation)
-                const missingIndexes = specsFieldsIndexes.filter((spec) => {
-                    const keySignature = JSON.stringify(Object.keys(spec.key ?? {}).sort());
-                    return !existingNames.has(spec.name!) && !existingKeys.has(keySignature);
+                const missingIndexes = specsIndexes.filter((spec) => {
+                    return !existingNames.has(spec.name!) && !existingKeys.has(indexKeySignature(spec));
                 });
                 if (missingIndexes.length) {
                     await col.createIndexes(missingIndexes)
@@ -163,13 +192,12 @@ async function initializeOnDatabase(collections: Collection[]) {
 
                 // Purge orphan indexes (fields removed from schema)
                 if (collection.purgeOrphanIndexes) {
-                    const expectedKeys = new Set(specsFieldsIndexes.map((idx) =>
-                        JSON.stringify(Object.keys(idx.key!).sort())
-                    ));
+                    const expectedKeys = new Set(specsIndexes.map(indexKeySignature));
+                    // The default `createdAt/updatedAt` index is framework-owned: never a purge target
+                    expectedKeys.add(JSON.stringify(['createdAt', 'updatedAt']));
                     for (const idx of existingIndexes) {
                         if (idx.name === '_id_') continue; // built-in
-                        const idxKeys = JSON.stringify(Object.keys(idx.key!).sort());
-                        if (!expectedKeys.has(idxKeys)) {
+                        if (!expectedKeys.has(indexKeySignature(idx))) {
                             await col.dropIndex(idx.name!);
                             console.log(`🧹 Dropped orphan index: ${collection.slug}.${idx.name}`.gray);
                         }

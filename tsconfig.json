@@ -5,6 +5,10 @@
     "target": "ESNext",
     "module": "Preserve",
     "moduleDetection": "force",
+    // The framework's decorators (`@CheckIfCollectionExists()`, `@LogSlowQuery()`, …) are
+    // legacy decorators — without this flag they are read as ES decorators and silently
+    // ignored (the guard never runs). Mirrors packages/core/tsconfig.json.
+    "experimentalDecorators": true,
     "jsx": "react-jsx",
     "allowJs": true,
     "types": ["bun"],
@@ -26,5 +30,7 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
-  }
+  },
+  // The CLI scaffolds a project with `{{placeholder}}` files — not valid TypeScript until rendered.
+  "exclude": ["node_modules", "packages/cli/templates", "packages/*/node_modules", "docd", "dist"]
 }

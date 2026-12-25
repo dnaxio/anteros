@@ -34,16 +34,34 @@ const lifecycles = new Map<string, Lifecycle>();
 let destroyed = false;
 
 /**
- * Load `{tenant.dir}/lifecycle.ts` for every tenant. A missing file is fine —
- * a tenant simply has no lifecycle.
+ * Resolve a tenant's lifecycle file — `{tenant.dir}/lifecycle.ts`, or the
+ * folder form `{tenant.dir}/lifecycle/index.ts`. Both at once is ambiguous:
+ * `lifecycle.ts` wins, with one warning.
+ */
+async function lifecycleFile(dir: string): Promise<string | undefined> {
+    const flat = path.join(process.cwd(), dir, "lifecycle.ts");
+    const nested = path.join(process.cwd(), dir, "lifecycle", "index.ts");
+    const [hasFlat, hasNested] = await Promise.all([fs.exists(flat), fs.exists(nested)]);
+    if (hasFlat && hasNested) {
+        logger.file("warn", "lifecycle: both lifecycle.ts and lifecycle/index.ts exist — lifecycle.ts wins", { dir });
+    }
+    if (hasFlat) return flat;
+    if (hasNested) return nested;
+    return undefined;
+}
+
+/**
+ * Load a tenant's lifecycle — `{tenant.dir}/lifecycle.ts` or
+ * `{tenant.dir}/lifecycle/index.ts`. A missing file is fine: a tenant simply
+ * has no lifecycle.
  */
 async function loadLifecycles(): Promise<void> {
     lifecycles.clear();
     destroyed = false;
     for (const tenant of cfg.tenants ?? []) {
         try {
-            const file = path.join(process.cwd(), tenant.dir, "lifecycle.ts");
-            if (!(await fs.exists(file))) continue;
+            const file = await lifecycleFile(tenant.dir);
+            if (!file) continue;
             const module = await import(file);
             const lifecycle = module?.default;
             if (lifecycle?._isLifecycle_) {
@@ -72,18 +90,29 @@ function buildContext(tenant: Tenant, extra?: Record<string, any>) {
 }
 
 /**
- * Run every `beforeBoot` hook, sequentially in `cfg.tenants` order. Blocking:
- * a throwing hook aborts the boot (fail-fast).
+ * Run every `beforeBoot` hook, sequentially in `cfg.tenants` order. Blocking: a
+ * throwing or timed-out hook aborts the boot — unless that tenant opted into
+ * `beforeBootOnError: 'skip'`, which logs and lets the other tenants boot.
  */
 async function runBeforeBoot(): Promise<void> {
     for (const tenant of cfg.tenants ?? []) {
         const lifecycle = lifecycles.get(tenant.id);
         if (!lifecycle?.enabled || !lifecycle.beforeBoot) continue;
+        const timeout = lifecycle.beforeBootTimeout ?? 0;
         try {
-            await lifecycle.beforeBoot(buildContext(tenant));
+            const pending = Promise.resolve().then(() => lifecycle.beforeBoot!(buildContext(tenant)));
+            await (timeout > 0
+                ? withTimeout(pending, timeout, `lifecycle beforeBoot timed out after ${timeout}ms`)
+                : pending);
             logger.file("lifecycle: beforeBoot", { tenant: tenant.id });
         } catch (err: any) {
-            logger.error(`lifecycle beforeBoot failed for tenant '${tenant.id}'`, { error: err?.message, stack: err?.stack });
+            const policy = lifecycle.beforeBootOnError ?? "abort";
+            logger.error(`lifecycle beforeBoot failed for tenant '${tenant.id}'`, {
+                error: err?.message,
+                stack: err?.stack,
+                policy,
+            });
+            if (policy === "skip") continue;
             throw new Error(`[${tenant.id}] lifecycle beforeBoot failed: ${err?.message ?? err}`);
         }
     }

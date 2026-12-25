@@ -180,16 +180,11 @@ describe("Cross-Origin-Resource-Policy", () => {
 });
 
 describe("GET /health", () => {
-    it("returns metrics + client ip", async () => {
+    it("returns a liveness flag only (#54) — details moved to /metrics", async () => {
         const { url, server } = await bootAppWith(() => {});
         const res = await fetch(`${url}/health`);
         expect(res.status).toBe(200);
-        const body: any = await res.json();
-        expect(typeof body.pid).toBe("number");
-        expect(typeof body.ip).toBe("string");
-        expect(body.requests).toBeDefined();
-        expect(body.memory).toBeDefined();
-        expect(body.cpu).toBeDefined();
+        expect(await res.json()).toEqual({ ok: true });
         server.stop(true);
     });
 });
@@ -279,7 +274,7 @@ describe("access log sanitisation (#39)", () => {
 describe("body limit (#51)", () => {
     it("rejects a request body over the 16MB default", async () => {
         const { url, server } = await bootAppWith((app) => {
-            app.post("/echo", async (c) => c.json({ ok: true }));
+            app.post("/echo", async (c: any) => c.json({ ok: true }));
         });
 
         const res = await fetch(`${url}/echo`, {

@@ -8,6 +8,7 @@ import type {
     AnterosError,
     ApiAction,
     PublicConfig,
+    RequestCredentials,
     RestClientOptions,
     RestRequestOptions,
     SdkEvent,
@@ -63,7 +64,10 @@ class Client {
         this.#server = options.server.replace(/\/+$/, "");
         this.#tenant = options.tenant;
         this.#headers = { ...(options.headers ?? {}) };
-        this.#persistToken = options.token?.persist ?? true;
+        // #71 — opt-in: a token in `localStorage` is readable by any script of the
+        // origin (one XSS steals a token valid for its whole lifetime). Default is
+        // in-memory only; `token: { persist: true }` restores the old behaviour.
+        this.#persistToken = options.token?.persist ?? false;
         // Scope the storage key to the server **and** the tenant: a global key made a
         // second client (another tenant, another server) pick the previous token.
         const scope = `${this.#server}|${options.tenant}`;

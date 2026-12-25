@@ -461,6 +461,7 @@ async function normalizeMessages(input: AgentInput): Promise<AgentMessage[]> {
                     : [];
                 const declared = source.toolCalls as AgentToolCall[] | undefined;
                 const thinking = source.thinking as AgentAssistantMessage["thinking"];
+                const providerItems = (source as any).providerItems as any[] | undefined;
 
                 out.push({
                     role: "assistant",
@@ -469,6 +470,7 @@ async function normalizeMessages(input: AgentInput): Promise<AgentMessage[]> {
                         ? { toolCalls: [...(declared ?? []), ...inline.map(toToolCall)] }
                         : {}),
                     ...(thinking?.length ? { thinking } : {}),
+                    ...(providerItems?.length ? { providerItems } : {}),
                     ...named,
                 });
                 break;
@@ -501,4 +503,4 @@ async function normalizeMessages(input: AgentInput): Promise<AgentMessage[]> {
     return out;
 }
 
-export { normalizeMessages, serializeToolResult, toolResultMedia };
+export { normalizeMessages, serializeToolResult, toolResultMedia, assertPublicRemoteUrl, fetchRemoteFile };

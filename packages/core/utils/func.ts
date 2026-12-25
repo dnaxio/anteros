@@ -9,6 +9,7 @@ import type { ActionsApiList } from '../types/api';
 import * as Jose from "jose"
 import { cfg } from '../server/config';
 import { AppError } from '../lib/error';
+import { revokeToken } from '../lib/tokenRevocation';
 type DeepRecord = Record<string, unknown>;
 
 
@@ -29,6 +30,9 @@ const jwt = {
             .setProtectedHeader({ alg: 'HS256' })
             .setIssuedAt()
             .setExpirationTime(EXPIRES_IN)
+        // #66 — a unique id per token, so it can be revoked on its own (`logout`,
+        // `jwt.revoke`). A caller-provided `jti` is kept as it is.
+        if (typeof payload?.jti !== 'string' || !payload.jti) signer.setJti(crypto.randomUUID())
 
         // The configured issuer / audience are defaults: a token the framework
         // signs must be one the framework verifies (#52).
@@ -68,7 +72,23 @@ const jwt = {
                 expired: isExpired,
             }
         }
-    }
+    },
+    /**
+     * Revoke a token **by value** (#66) — it stops working before its `exp`
+     * (`401 TOKEN_REVOKED`). The tenant comes from the token's own claim; an
+     * unchanged token (signed without `jti`) cannot be revoked individually.
+     */
+    revoke: async (token: string): Promise<{ revoked: boolean; jti?: string }> => {
+        const { value, error } = await jwt.verify(token);
+        if (error || !value) {
+            throw new AppError('Invalid token', { status: 401, code: 'INVALID_TOKEN' });
+        }
+        const claim = value['tenant'] ?? value['_tenant_'] ?? value['tenant_id'];
+        if (typeof claim !== 'string' || !claim) {
+            throw new AppError('Token has no tenant claim', { status: 400, code: 'TENANT_CLAIM_REQUIRED' });
+        }
+        return revokeToken(claim, value);
+    },
 }
 
 
@@ -168,9 +188,47 @@ function pick<T extends DeepRecord>(data: T | T[], keys: string[]): Partial<T> |
 }
 
 /**
+ * Keys that would reach (or overwrite) a prototype when used to index a plain
+ * object — `result["__proto__"]` is `Object.prototype` itself. Never a valid
+ * field name: a client document carrying one is an injection attempt.
+ */
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Does a (dot-notated) key path contain a prototype-touching segment? */
+function isUnsafeKeyPath(path: string): boolean {
+    return path.split('.').some((segment) => UNSAFE_OBJECT_KEYS.has(segment));
+}
+
+/**
+ * First prototype-touching key in a **client-supplied** document (any depth,
+ * arrays included), or `null`. Used at the external API edge, before anything
+ * walks or indexes the payload.
+ */
+function findUnsafeKey(value: unknown): string | null {
+    if (Array.isArray(value)) {
+        for (const item of value) {
+            const hit = findUnsafeKey(item);
+            if (hit) return hit;
+        }
+        return null;
+    }
+    if (!value || typeof value !== 'object') return null;
+    for (const [key, child] of Object.entries(value)) {
+        if (isUnsafeKeyPath(key)) return key;
+        const hit = findUnsafeKey(child);
+        if (hit) return hit;
+    }
+    return null;
+}
+
+/**
  * Converts MongoDB dot-notation into a nested structure for Joi validation.
  * Ex: { "address.zip": "BP28", "items.0.name": "x" } → { address: { zip }, items: [{ name }] }
  * Operator keys ($inc, $push…) are left as-is.
+ *
+ * Prototype-touching keys (`__proto__`, `constructor`, `prototype` — as a whole
+ * key or a dotted segment) are **refused**: assigning through them would write
+ * on `Object.prototype` and poison every plain object in the process (#proto).
  */
 function unflattenKeys(input: Record<string, unknown>): Record<string, unknown> {
     const result: Record<string, unknown> = {};
@@ -179,6 +237,9 @@ function unflattenKeys(input: Record<string, unknown>): Record<string, unknown> 
         if (key.startsWith('$')) {
             result[key] = value;
             continue;
+        }
+        if (isUnsafeKeyPath(key)) {
+            throw new AppError(`Unsafe field key '${key}'`, { code: 'UNSAFE_FIELD_KEY', status: 400 });
         }
         const parts = key.split('.');
         let target: any = result;
@@ -609,9 +670,11 @@ async function buildInput<T>(data: any | any[], options?: FormatInputOptions): P
 
 
 
-            /* Set Password Hash For Single */
+            /* Set Password Hash For Single — async (#70): a sync hash blocked the
+               event loop for the whole argon2 run, so an `insertMany` of N users
+               froze every other request for N × hash. */
             if (fieldType == 'password' && dataValue) {
-                data[fieldName] = Bun.password.hashSync(dataValue)
+                data[fieldName] = await Bun.password.hash(dataValue)
             }
         }
 
@@ -692,6 +755,22 @@ function toBson<T>(data: any | any[], _options?: FormatInputOptions): T {
         Object.assign(data, data_);
     }
     return data;
+}
+
+/**
+ * Collections a **client-supplied** pipeline may join: the tenant's declared
+ * collections and file collections, plus the framework collections `aggregate`
+ * already allows. Internal collections outside this list (`_vars_`, `_tasks_`…)
+ * stay unreachable through a `$lookup`.
+ */
+const FRAMEWORK_LOOKUP_COLLECTIONS = ['_audit_', '_locks_', '_workflows_'];
+
+function allowedLookupCollections(tenant?: string): string[] {
+    return [
+        ...(cfg.collections ?? []).filter((c) => c._tenant_ === tenant).map((c) => c.slug),
+        ...(cfg.fileCollections ?? []).filter((fc) => fc._tenant_ === tenant).map((fc) => fc.slug),
+        ...FRAMEWORK_LOOKUP_COLLECTIONS,
+    ];
 }
 
 function buildPipeline(p: FindOptions, options?: {
@@ -838,9 +917,14 @@ function buildPipeline(p: FindOptions, options?: {
 
                 let as = include.as || include.localField
 
-                // Flaw 3: never trust client-supplied $lookup sub-pipeline — scan it
+                // Flaw 3: never trust client-supplied $lookup sub-pipeline — scan it,
+                // and bound its own $lookup targets to the tenant's collections (a nested
+                // $lookup used to reach `_audit_` / any internal collection unchecked).
                 if (include.pipeline && Array.isArray(include.pipeline)) {
-                    const check = isSafeAggregatePipeline(include.pipeline as Array<Record<string, unknown>>)
+                    const check = isSafeAggregatePipeline(
+                        include.pipeline as Array<Record<string, unknown>>,
+                        allowedLookupCollections(options?.col?._tenant_),
+                    )
                     if (!check.isSafe) {
                         throw check.error ?? new AppError('Unauthorized $include pipeline', {
                             code: 'UNAUTHORIZED_PIPELINE_KEYS',
@@ -1274,6 +1358,9 @@ export {
     omit,
     pick,
     unflattenKeys,
+    isUnsafeKeyPath,
+    findUnsafeKey,
+    allowedLookupCollections,
     toJson,
     stringToBoolean,
     cleanDeep,

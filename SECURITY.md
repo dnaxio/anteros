@@ -8,8 +8,10 @@ Security fixes are released on the **latest published version** of each package:
 - `@anteros/cli`
 - `@anteros/sdk`
 - `@anteros/duckdb`
+- `@anteros/gateway`
+- `@anteros/reco`
 
-Older 0.x versions are not maintained — upgrade before reporting, when you can.
+Older versions are not maintained — upgrade before reporting, when you can.
 
 ## Reporting a vulnerability
 

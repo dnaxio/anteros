@@ -14,6 +14,27 @@ export function LogSlowQuery(): any {
             return descriptor;
         }
         const originalMethod = descriptor.value;
+        // An async generator (`findStream` / `aggregateStream`) must stay a generator:
+        // an `async function` wrapper would hand the caller a Promise, not an iterator.
+        if (isAsyncGenerator(originalMethod)) {
+            descriptor.value = async function* (this: any, ...args: any[]) {
+                const start = performance.now();
+                try {
+                    yield* originalMethod.apply(this, args);
+                } finally {
+                    const duration = performance.now() - start;
+                    const slowMs = cfg.server.logging?.slowQueryMs ?? 200;
+                    if (duration >= slowMs) {
+                        logger.file('warn', `Slow ${propertyKey} (${Math.round(duration)}ms)`, {
+                            collection: args[0],
+                            tenant: this.tenant_id,
+                            duration: Math.round(duration),
+                        });
+                    }
+                }
+            };
+            return descriptor;
+        }
         descriptor.value = async function (this: any, ...args: any[]) {
             const start = performance.now();
             try {
@@ -34,6 +55,16 @@ export function LogSlowQuery(): any {
     }
 }
 
+/**
+ * A legacy decorator wraps a method in an `async function`, which turns an async
+ * generator into something that returns a Promise — the caller then fails with
+ * "iterable should have an iterator symbol". Decorators that wrap a method must
+ * keep the generator shape (`async function*` + `yield*`).
+ */
+function isAsyncGenerator(fn: unknown): boolean {
+    return typeof fn === "function" && (fn as any).constructor?.name === "AsyncGeneratorFunction";
+}
+
 
 // decoration function checkCollectionExists
 export function CheckIfCollectionExists(): any {
@@ -42,15 +73,27 @@ export function CheckIfCollectionExists(): any {
             return descriptor;
         }
         const originalMethod = descriptor.value;
-        descriptor.value = async function (this: any, ...args: any[]) {
-            let collection = args[0];
-            let col = getCollection(collection, this.tenant_id)
+        const assertExists = function (this: any, args: any[]) {
+            const collection = args[0];
+            const col = getCollection(collection, this.tenant_id);
             if (!col) {
                 throw new AppError(`collection '${collection}' not found`, {
                     code: 'COLLECTION_NOT_FOUND',
                     status: 500
-                })
+                });
             }
+        };
+        // `findStream` / `aggregateStream` are async generators — the guard must keep
+        // the generator shape (`yield*`) or the caller gets a Promise instead of an iterator.
+        if (isAsyncGenerator(originalMethod)) {
+            descriptor.value = async function* (this: any, ...args: any[]) {
+                assertExists.call(this, args);
+                yield* originalMethod.apply(this, args);
+            };
+            return descriptor;
+        }
+        descriptor.value = async function (this: any, ...args: any[]) {
+            assertExists.call(this, args);
             return await originalMethod.apply(this, args);
         };
         return descriptor;

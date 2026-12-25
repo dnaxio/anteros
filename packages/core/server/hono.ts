@@ -4,6 +4,7 @@ import { compress } from 'hono/compress'
 import { ipRestriction } from "hono/ip-restriction"
 import { bodyLimit } from "hono/body-limit"
 import { secureHeaders } from "hono/secure-headers"
+import { getCookie } from "hono/cookie"
 import { HTTPException } from "hono/http-exception"
 import { getConnInfo } from "hono/bun"
 import type { ConnInfo, GetConnInfo } from "hono/conninfo"
@@ -24,6 +25,9 @@ import { DEFAULT_REDACT_KEYS, isSensitiveKey, redactKeys } from "../lib/redact";
 import { AppError } from "../lib/error";
 import { getMetrics } from "./metrics";
 import { socketStats } from "../lib/sockets";
+import { replicationMetrics } from "../database/replication";
+import { metricsToken, tokenMatches } from "./metricsAuth";
+import { isTokenRevoked, revocationEnabled } from "../lib/tokenRevocation";
 import { logger } from "../utils/logger";
 import type { HonoVariables } from "./env";
 
@@ -39,7 +43,7 @@ const TEXTUAL_BODY = /(^text\/)|json|xml|x-www-form-urlencoded|graphql/i;
 /** Methods whose body is captured by default (`logging.http.methods` overrides). */
 const DEFAULT_CAPTURE_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 
-async function captureBody(res: Response, maxBytes: number): Promise<CapturedBody | undefined> {
+async function captureBody(res: { body: ReadableStream<Uint8Array> | null }, maxBytes: number): Promise<CapturedBody | undefined> {
     if (!res.body) return undefined;
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -386,14 +390,10 @@ function createApp(): Hono<{ Variables: HonoVariables }> {
         return bodyLimit({ maxSize })(c, next);
     });
 
-    // ── Health & metrics (built-in, zero dependency) ──
-    app.get('/health', (c) => {
-        return c.json({
-            ...getMetrics(),
-            sockets: socketStats(),
-            ip: c.get('clientIp') ?? 'unknown',
-        });
-    });
+    // ── Health & metrics (#54) ──
+    // Liveness only: what a proxy or an orchestrator needs, and nothing a stranger
+    // can mine (pid, env, CPU, tenant list…).
+    app.get('/health', (c) => c.json({ ok: true }));
 
 
 
@@ -448,7 +448,16 @@ function createApp(): Hono<{ Variables: HonoVariables }> {
                 hostname: Bun.env.HOSTNAME || process.env.HOSTNAME || 'localhost',
                 platform: Bun.env.PLATFORM || process.env.PLATFORM || 'unknown',
             })
-            const bearer = c.req.header('Authorization')?.replace('Bearer ', '');
+            // #69 — parse the header instead of string-replacing: RFC 7235 makes the
+            // scheme case-insensitive and `Bearer` must be at the start (an anchored
+            // match also tolerates extra whitespace and rejects `X-Bearer …`).
+            const authHeader = c.req.header('Authorization');
+            const headerToken = /^Bearer\s+(.+)$/i.exec(authHeader ?? '')?.[1]?.trim();
+            // #68 — the cookie is read only when no Authorization header was sent, and
+            // only when the app named it (`server.jwt.cookie`): a cookie session is an
+            // opt-in, never a default transport.
+            const cookieName = cfg.server.jwt?.cookie;
+            const bearer = headerToken || (!authHeader && typeof cookieName === 'string' && cookieName ? getCookie(c, cookieName) : undefined);
             if (bearer) {
                 const { value, error, expired } = await jwt.verify(bearer);
                 const isValid = !error && value != null;
@@ -475,22 +484,56 @@ function createApp(): Hono<{ Variables: HonoVariables }> {
         })
     })
 
-    // A token that was **presented** must verify — everywhere (#52). The two session
+    // A token that was **presented** must verify — everywhere (#52). The session
     // endpoints are the exception: `login` is how a client replaces an expired token,
-    // and `logout` must work whatever state the token is in.
+    // and `logout` must work whatever state the token is in. The metrics route is the
+    // other one: it carries its **own** token (not a JWT) and verifies it itself, in
+    // constant time. The exemption is **explicit** — an allow-list, never an accident
+    // of registration order.
     const SESSION_PATH = /\/api\/[^/]+\/collections\/[^/]+\/(?:login|logout)\/?$/;
+    const SKIP_JWT_VERIFY = [/^\/health\/?$/, /^\/metrics\/?$/, SESSION_PATH];
     app.use(async (c, next) => {
         const token = (c as any).get('token') as { provided?: boolean; value?: string | null; expired?: boolean } | undefined;
         if (!token?.provided || token.value) return next();
-        if (SESSION_PATH.test(c.req.path)) return next();
+        if (SKIP_JWT_VERIFY.some((pattern) => pattern.test(c.req.path))) return next();
         return c.json({
             message: token.expired ? 'Token expired' : 'Invalid token',
             code: token.expired ? 'TOKEN_EXPIRED' : 'INVALID_TOKEN',
         }, 401);
     });
 
+    // ── Detailed metrics (#54) — a dedicated route, mounted only when a token is
+    // configured, after the global limiter (so an anonymous caller cannot hammer it)
+    // and after the JWT gate, which skips it by name. A metrics token is not a JWT:
+    // it is read here (`x-metrics-token`, `Authorization: Metrics <token>` or
+    // `Authorization: Bearer <token>`) and compared in constant time.
+    const metricsAuthToken = metricsToken();
+    if (metricsAuthToken) {
+        app.get('/metrics', (c) => {
+            const header = c.req.header('Authorization') ?? '';
+            const scheme = /^(?:Bearer|Metrics)\s+(.+)$/i.exec(header);
+            const provided = (c.req.header('x-metrics-token') ?? scheme?.[1] ?? '').trim();
+
+            if (!tokenMatches(provided, metricsAuthToken)) {
+                c.header('WWW-Authenticate', 'Bearer, Metrics');
+                return c.json({ message: 'Unauthorized', code: 'METRICS_UNAUTHORIZED' }, 401);
+            }
+
+            return c.json({
+                ...getMetrics(),
+                sockets: socketStats(),
+                replication: replicationMetrics(),
+                ip: c.get('clientIp') ?? 'unknown',
+            });
+        });
+    }
+
     // Tenant-bound tokens (#35) — a JWT carrying a `tenant` claim only opens that
-    // tenant's routes. `requireTenantClaim` rejects claim-less (legacy) tokens once set.
+    // tenant's routes. A token **without** the claim is refused on a tenant-scoped
+    // path by default (#65): a claim-less token (signed outside the login wrapper,
+    // or a legacy one) used to pass the check above untouched and open every
+    // tenant. `requireTenantClaim: false` restores the permissive behaviour for a
+    // deployment that still has tokens it cannot re-issue.
     app.use(async (c, next) => {
         const token = (c as any).get('token') as { decoded: Record<string, unknown> | null; provided?: boolean } | undefined;
         const claim = token?.decoded?.['tenant'] ?? token?.decoded?.['_tenant_'] ?? token?.decoded?.['tenant_id'];
@@ -502,11 +545,46 @@ function createApp(): Hono<{ Variables: HonoVariables }> {
                 ? segments[2]
                 : undefined;
 
-        if (token?.provided && claim === undefined && cfg.server.jwt?.requireTenantClaim === true) {
+        const claimRequired = cfg.server.jwt?.requireTenantClaim !== false;
+        // `login` / `logout` stay reachable with whatever token the caller presents —
+        // login is how an expired token is replaced (same exemption as the JWT gate).
+        const sessionPath = SESSION_PATH.test(c.req.path);
+        if (token?.provided && claim === undefined && tenantId !== undefined && claimRequired && !sessionPath) {
             return c.json({ message: 'Tenant claim required', code: 'TENANT_CLAIM_REQUIRED' }, 401);
         }
         if (claim !== undefined && tenantId !== undefined && String(claim) !== tenantId) {
             return c.json({ message: 'Token does not belong to this tenant', code: 'TENANT_MISMATCH' }, 401);
+        }
+
+        // After the signature: the app's own check (`server.jwt.onVerify`) and, if it
+        // opted in, the revocation records (#66). Neither costs anything by default —
+        // no hook, no option → not a single extra query per request. The session paths
+        // are skipped: login replaces an expired/revoked token.
+        if (token?.decoded && tenantId && !sessionPath) {
+            const onVerify = cfg.server.jwt?.onVerify;
+            if (onVerify) {
+                let allowed: boolean;
+                try {
+                    allowed = (await onVerify({
+                        token: (token as any).value ?? '',
+                        decoded: token.decoded,
+                        tenant: tenantId,
+                        path: c.req.path,
+                        method: c.req.method,
+                    })) !== false;
+                } catch (err: any) {
+                    allowed = false;
+                    logger.file('warn', 'jwt onVerify threw — request rejected', {
+                        tenant: tenantId, error: err?.message ?? String(err),
+                    });
+                }
+                if (!allowed) return c.json({ message: 'Token rejected', code: 'TOKEN_REJECTED' }, 401);
+            }
+
+            const revocation = revocationEnabled();
+            if (revocation.enabled && await isTokenRevoked(tenantId, token.decoded, revocation.cacheTtlMs)) {
+                return c.json({ message: 'Token revoked', code: 'TOKEN_REVOKED' }, 401);
+            }
         }
 
         await next();

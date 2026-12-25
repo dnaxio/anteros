@@ -95,7 +95,7 @@ describe("JWT hygiene — a presented token must verify (#52)", () => {
     });
 
     it("accepts a valid token", async () => {
-        const token = await jwt.sign({ sub: "u" });
+        const token = await jwt.sign({ sub: "u", tenant: TENANT });
         expect((await find(token)).status).toBe(200);
     });
 

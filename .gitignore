@@ -8,7 +8,6 @@ out
 dist
 *.tgz
 bun.lockb
-bun.lock
 demo/*
 .agents/*
 AGENTS.md
@@ -25,6 +24,9 @@ logs
 .logs
 _.log
 report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
+
+# npm registry token written by the release workflow (never commit it)
+.npmrc
 
 # dotenv environment variable files
 .env

@@ -221,6 +221,22 @@ describe("MCP authentication (#28)", () => {
             body: JSON.stringify(body),
         });
 
+    /**
+     * The MCP endpoint streams its answer: `fetch` resolves while the handler is
+     * still finishing, so an audit entry can land a few ms after the response.
+     * Wait for it instead of racing the write (the old flake).
+     */
+    async function waitForEntry(collection: any, filter: Record<string, unknown>, timeoutMs = 3000) {
+        const until = Date.now() + timeoutMs;
+        let doc: any = null;
+        while (Date.now() < until) {
+            doc = await collection.findOne(filter);
+            if (doc) return doc;
+            await Bun.sleep(25);
+        }
+        return doc;
+    }
+
     it("requires a token by default", async () => {
         await load();
         const { server, url } = await serve();
@@ -285,15 +301,30 @@ describe("MCP authentication (#28)", () => {
         tenant.database.db = client.db();
         await syncMcpTools();
 
+        const audit = client.db().collection("_audit_");
+        // Start clean — and wait out a drop still in flight from a previous run
+        // (`Cannot create collection … database is in the process of being dropped`).
+        for (let i = 0; i < 40; i++) {
+            try {
+                await client.db().dropDatabase();
+                await audit.insertOne({ probe: true });
+                await audit.deleteMany({ probe: true });
+                break;
+            } catch {
+                await Bun.sleep(50);
+            }
+        }
+
         const { server, url } = await serve();
         try {
             const auth = { Authorization: `Bearer ${await token()}` };
 
-            // Allowed call → success entry, args as validated (Joi defaults applied)
+            // Allowed call → success entry, args as validated (Joi defaults applied).
+            // The MCP endpoint answers over a stream: the response can resolve before
+            // the handler's audit write has landed, so wait for the entry (do not race it).
             await rpc(url, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: { msg: "audited" } } }, auth);
 
-            const audit = client.db().collection("_audit_");
-            const ok: any = await audit.findOne({ "operation.action": "mcp.tools/call", "operation.status": "success" });
+            const ok: any = await waitForEntry(audit, { "operation.action": "mcp.tools/call", "operation.status": "success" });
             expect(ok).toBeDefined();
             expect(ok.operation.collection).toBe("_mcp_:echo");
             expect(ok.operation.input.args).toEqual({ msg: "audited", times: 1 });
@@ -304,7 +335,7 @@ describe("MCP authentication (#28)", () => {
             cfg.mcpTools!.find((t) => t.name === "echo")!.api = { access: { call: () => false } };
             await rpc(url, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo", arguments: { msg: "nope" } } }, auth);
 
-            const denied: any = await audit.findOne({ "operation.action": "mcp.tools/call", "operation.status": "error" });
+            const denied: any = await waitForEntry(audit, { "operation.action": "mcp.tools/call", "operation.status": "error" });
             expect(denied).toBeDefined();
             expect(denied.operation.error.code).toBe("ACCESS_DENIED");
             expect(denied.operation.result).toBeNull();

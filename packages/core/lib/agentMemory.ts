@@ -1,6 +1,7 @@
 import { AppError } from "./error";
 import { parseDuration } from "../utils/func";
 import { syncTtlRetention } from "../database/ttl";
+import { quackPool, withQuackClient } from "./quackPool";
 import { Redis } from "ioredis";
 import { createHash } from "node:crypto";
 import type { Db } from "mongodb";
@@ -918,8 +919,11 @@ export class DuckdbAgentMemory implements AgentMemory {
     #maxMessages: number;
     #ttlMs: number | null;
     #stateTable: string;
+    #remote: boolean;
     #db: any = null;
     #ready: Promise<any> | null = null;
+    /** The tables exist on the shared pool — one DDL per store, not one per borrow. */
+    #ensured: Promise<void> | null = null;
     #lastPurge = 0;
 
     constructor(options: DuckdbAgentMemoryOptions) {
@@ -956,11 +960,57 @@ export class DuckdbAgentMemory implements AgentMemory {
         this.#maxMessages = Math.max(1, options.maxMessages ?? DEFAULT_MAX_MESSAGES);
         this.#ttlMs = ttlMs;
         this.#stateTable = `${table}__state`;
+        this.#remote = /^quack:/i.test(url);
     }
 
-    /** The underlying instance, opened on first use (tests, diagnostics). */
+    /**
+     * The underlying client — the instance of a local file, or the shared pool of a
+     * Quack endpoint (tests, diagnostics).
+     */
     async db(): Promise<any> {
+        if (this.#remote) return quackPool(this.#options.url, this.#options.token);
         return this.#open();
+    }
+
+    /**
+     * Run `work` on a DuckDB client: the dedicated instance of a local file, or a
+     * client borrowed from the **shared** pool of a Quack endpoint — one bounded set
+     * of sessions for every store pointed at the same server, instead of one session
+     * per store (the server refuses new clients past `quack_server_max_connections`).
+     */
+    async #withDb<T>(work: (db: any) => Promise<T>): Promise<T> {
+        if (!this.#remote) return work(await this.#open());
+        return withQuackClient(this.#options.url, this.#options.token, async (db: any) => {
+            await this.#ensureTables(db);
+            return work(db);
+        });
+    }
+
+    /** Create the two tables once per store — `IF NOT EXISTS` is idempotent, not free. */
+    #ensureTables(db: any): Promise<void> {
+        if (!this.#ensured) {
+            this.#ensured = (async () => {
+                // A statement **without** values is shipped to the Quack server as text,
+                // which leaves the client's attached-catalog cache without the new
+                // table: the next prepared read (a statement with values, run by the
+                // client engine) would claim it does not exist. An empty `values` array
+                // routes the DDL through the client engine — the attached catalog is its
+                // default — so the cache learns the table along with the server.
+                const create = (sql: string) => db.exec(sql, []);
+                await create(
+                    `CREATE TABLE IF NOT EXISTS "${this.#options.table}" ` +
+                    `(id VARCHAR PRIMARY KEY, resource_id VARCHAR, data JSON, updated_at BIGINT)`,
+                );
+                await create(
+                    `CREATE TABLE IF NOT EXISTS "${this.#stateTable}" ` +
+                    `(id VARCHAR PRIMARY KEY, value JSON, updated_at BIGINT)`,
+                );
+            })().catch((error) => {
+                this.#ensured = null; // a transient failure is retried on the next call
+                throw error;
+            });
+        }
+        return this.#ensured;
     }
 
     #open(): Promise<any> {
@@ -969,25 +1019,13 @@ export class DuckdbAgentMemory implements AgentMemory {
 
         this.#ready = (async () => {
             const { DuckdbQuackInstance } = await import("@anteros/duckdb");
-            const url = this.#options.url;
-            const remote = /^quack:/i.test(url);
-            const db = new DuckdbQuackInstance(remote
-                ? { url, ...(this.#options.token ? { token: this.#options.token } : {}) }
-                : { dbPath: url });
+            const db = new DuckdbQuackInstance({ dbPath: this.#options.url });
 
-            // A statement **without** values is shipped to the Quack server as text,
-            // which leaves the client's attached-catalog cache without the new
-            // table: the next prepared read (a statement with values, run by the
-            // client engine) would claim it does not exist. An empty `values` array
-            // routes the DDL through the client engine — the attached catalog is its
-            // default — so the cache learns the table along with the server.
-            const create = (sql: string) => (remote ? db.exec(sql, []) : db.exec(sql));
-
-            await create(
+            await db.exec(
                 `CREATE TABLE IF NOT EXISTS "${this.#options.table}" ` +
                 `(id VARCHAR PRIMARY KEY, resource_id VARCHAR, data JSON, updated_at BIGINT)`,
             );
-            await create(
+            await db.exec(
                 `CREATE TABLE IF NOT EXISTS "${this.#stateTable}" ` +
                 `(id VARCHAR PRIMARY KEY, value JSON, updated_at BIGINT)`,
             );
@@ -1003,116 +1041,123 @@ export class DuckdbAgentMemory implements AgentMemory {
     }
 
     async get(threadId: string, ctx?: AgentMemoryContext): Promise<AgentMessage[]> {
-        const db = await this.#open();
-        const key = threadKey(threadId, ctx, this.#scoped);
-        const { rows } = await db.exec(`SELECT data FROM "${this.#options.table}" WHERE id = $1`, [key]);
-        if (!rows.length) return [];
-        try {
-            const doc = JSON.parse(String(rows[0].data));
-            return Array.isArray(doc?.messages) ? (doc.messages as AgentMessage[]) : [];
-        } catch {
-            return [];
-        }
+        return this.#withDb(async (db) => {
+            const key = threadKey(threadId, ctx, this.#scoped);
+            const { rows } = await db.exec(`SELECT data FROM "${this.#options.table}" WHERE id = $1`, [key]);
+            if (!rows.length) return [];
+            try {
+                const doc = JSON.parse(String(rows[0].data));
+                return Array.isArray(doc?.messages) ? (doc.messages as AgentMessage[]) : [];
+            } catch {
+                return [];
+            }
+        });
     }
 
     async save(threadId: string, messages: AgentMessage[], ctx?: AgentMemoryContext): Promise<void> {
-        const db = await this.#open();
-        const key = threadKey(threadId, ctx, this.#scoped);
-        const trimmed = trimMessages(messages, this.#maxMessages);
-        const resourceId = this.#scoped ? ctx?.resourceId ?? null : null;
-        const now = Date.now();
+        await this.#withDb(async (db) => {
+            const key = threadKey(threadId, ctx, this.#scoped);
+            const trimmed = trimMessages(messages, this.#maxMessages);
+            const resourceId = this.#scoped ? ctx?.resourceId ?? null : null;
+            const now = Date.now();
 
-        // One read to keep `createdAt` and `title` — the upsert cannot preserve them
-        const previous = await db.exec(`SELECT data FROM "${this.#options.table}" WHERE id = $1`, [key]);
-        let doc: any = {};
-        try { doc = previous.rows[0] ? JSON.parse(String(previous.rows[0].data)) : {}; } catch { doc = {}; }
+            // One read to keep `createdAt` and `title` — the upsert cannot preserve them
+            const previous = await db.exec(`SELECT data FROM "${this.#options.table}" WHERE id = $1`, [key]);
+            let doc: any = {};
+            try { doc = previous.rows[0] ? JSON.parse(String(previous.rows[0].data)) : {}; } catch { doc = {}; }
 
-        const next = {
-            threadId,
-            resourceId: resourceId ?? undefined,
-            agentId: ctx?.agentId ?? doc.agentId ?? undefined,
-            title: doc.title ?? threadTitle(trimmed) ?? undefined,
-            messages: trimmed,
-            createdAt: doc.createdAt ?? new Date(now).toISOString(),
-            updatedAt: new Date(now).toISOString(),
-        };
+            const next = {
+                threadId,
+                resourceId: resourceId ?? undefined,
+                agentId: ctx?.agentId ?? doc.agentId ?? undefined,
+                title: doc.title ?? threadTitle(trimmed) ?? undefined,
+                messages: trimmed,
+                createdAt: doc.createdAt ?? new Date(now).toISOString(),
+                updatedAt: new Date(now).toISOString(),
+            };
 
-        await db.exec(
-            `INSERT INTO "${this.#options.table}" (id, resource_id, data, updated_at) VALUES ($1, $2, $3, $4) ` +
-            `ON CONFLICT (id) DO UPDATE SET resource_id = EXCLUDED.resource_id, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
-            [key, resourceId, JSON.stringify(next), now],
-        );
+            await db.exec(
+                `INSERT INTO "${this.#options.table}" (id, resource_id, data, updated_at) VALUES ($1, $2, $3, $4) ` +
+                `ON CONFLICT (id) DO UPDATE SET resource_id = EXCLUDED.resource_id, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+                [key, resourceId, JSON.stringify(next), now],
+            );
 
-        await this.#maybePurge(db, now);
+            await this.#maybePurge(db, now);
+        });
     }
 
     async clear(threadId: string, ctx?: AgentMemoryContext): Promise<void> {
-        const db = await this.#open();
-        const key = threadKey(threadId, ctx, this.#scoped);
-        await db.exec(`DELETE FROM "${this.#options.table}" WHERE id = $1`, [key]);
+        await this.#withDb(async (db) => {
+            const key = threadKey(threadId, ctx, this.#scoped);
+            await db.exec(`DELETE FROM "${this.#options.table}" WHERE id = $1`, [key]);
+        });
     }
 
     async getState(key: string, ctx?: AgentMemoryContext): Promise<AgentMemoryState | undefined> {
-        const db = await this.#open();
-        const { rows } = await db.exec(`SELECT value FROM "${this.#stateTable}" WHERE id = $1`, [key]);
-        if (!rows.length) return undefined;
-        try {
-            const parsed = JSON.parse(String(rows[0].value));
-            return { value: parsed?.value, updatedAt: parsed?.updatedAt ? new Date(parsed.updatedAt) : undefined };
-        } catch {
-            return undefined;
-        }
+        return this.#withDb(async (db) => {
+            const { rows } = await db.exec(`SELECT value FROM "${this.#stateTable}" WHERE id = $1`, [key]);
+            if (!rows.length) return undefined;
+            try {
+                const parsed = JSON.parse(String(rows[0].value));
+                return { value: parsed?.value, updatedAt: parsed?.updatedAt ? new Date(parsed.updatedAt) : undefined };
+            } catch {
+                return undefined;
+            }
+        });
     }
 
     async setState(key: string, value: AgentMemoryState, ctx?: AgentMemoryContext): Promise<void> {
-        const db = await this.#open();
-        const now = Date.now();
-        const payload = JSON.stringify({
-            value: value.value,
-            updatedAt: (value.updatedAt ?? new Date(now)).toISOString(),
+        await this.#withDb(async (db) => {
+            const now = Date.now();
+            const payload = JSON.stringify({
+                value: value.value,
+                updatedAt: (value.updatedAt ?? new Date(now)).toISOString(),
+            });
+            await db.exec(
+                `INSERT INTO "${this.#stateTable}" (id, value, updated_at) VALUES ($1, $2, $3) ` +
+                `ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+                [key, payload, now],
+            );
+            await this.#maybePurge(db, now);
         });
-        await db.exec(
-            `INSERT INTO "${this.#stateTable}" (id, value, updated_at) VALUES ($1, $2, $3) ` +
-            `ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
-            [key, payload, now],
-        );
-        await this.#maybePurge(db, now);
     }
 
     async clearState(key: string, ctx?: AgentMemoryContext): Promise<void> {
-        const db = await this.#open();
-        await db.exec(`DELETE FROM "${this.#stateTable}" WHERE id = $1`, [key]);
+        await this.#withDb(async (db) => {
+            await db.exec(`DELETE FROM "${this.#stateTable}" WHERE id = $1`, [key]);
+        });
     }
 
     async list(ctx?: AgentMemoryContext & { limit?: number }): Promise<AgentThread[]> {
-        const db = await this.#open();
-        const table = this.#options.table;
-        const scoped = this.#scoped && ctx?.resourceId;
-        if (scoped) assertKeyPart(ctx!.resourceId!, "resource");
+        return this.#withDb(async (db) => {
+            const table = this.#options.table;
+            const scoped = this.#scoped && ctx?.resourceId;
+            if (scoped) assertKeyPart(ctx!.resourceId!, "resource");
 
-        const limit = Math.max(1, Math.min(1000, Math.floor(ctx?.limit ?? DEFAULT_LIST_LIMIT)));
-        const { rows } = scoped
-            ? await db.exec(
-                `SELECT id, data, updated_at FROM "${table}" WHERE resource_id = $1 ORDER BY updated_at DESC LIMIT ${limit}`,
-                [ctx!.resourceId],
-            )
-            : await db.exec(`SELECT id, data, updated_at FROM "${table}" ORDER BY updated_at DESC LIMIT ${limit}`);
+            const limit = Math.max(1, Math.min(1000, Math.floor(ctx?.limit ?? DEFAULT_LIST_LIMIT)));
+            const { rows } = scoped
+                ? await db.exec(
+                    `SELECT id, data, updated_at FROM "${table}" WHERE resource_id = $1 ORDER BY updated_at DESC LIMIT ${limit}`,
+                    [ctx!.resourceId],
+                )
+                : await db.exec(`SELECT id, data, updated_at FROM "${table}" ORDER BY updated_at DESC LIMIT ${limit}`);
 
-        const threads: AgentThread[] = [];
-        for (const row of rows as any[]) {
-            try {
-                const doc = JSON.parse(String(row.data));
-                threads.push({
-                    threadId: String(doc.threadId ?? row.id),
-                    resourceId: doc.resourceId,
-                    title: doc.title,
-                    messages: Array.isArray(doc.messages) ? doc.messages.length : 0,
-                    createdAt: doc.createdAt ? new Date(doc.createdAt) : undefined,
-                    updatedAt: doc.updatedAt ? new Date(doc.updatedAt) : new Date(Number(row.updated_at)),
-                });
-            } catch { /* a broken row is skipped, never fatal */ }
-        }
-        return threads;
+            const threads: AgentThread[] = [];
+            for (const row of rows as any[]) {
+                try {
+                    const doc = JSON.parse(String(row.data));
+                    threads.push({
+                        threadId: String(doc.threadId ?? row.id),
+                        resourceId: doc.resourceId,
+                        title: doc.title,
+                        messages: Array.isArray(doc.messages) ? doc.messages.length : 0,
+                        createdAt: doc.createdAt ? new Date(doc.createdAt) : undefined,
+                        updatedAt: doc.updatedAt ? new Date(doc.updatedAt) : new Date(Number(row.updated_at)),
+                    });
+                } catch { /* a broken row is skipped, never fatal */ }
+            }
+            return threads;
+        });
     }
 
     /** Retention without a timer: prune on write, at most once an hour. */
@@ -1125,11 +1170,16 @@ export class DuckdbAgentMemory implements AgentMemory {
         await db.exec(`DELETE FROM "${this.#stateTable}" WHERE updated_at < $1`, [cutoff]).catch(() => {});
     }
 
-    /** Close the instance (a store is otherwise lazy: nothing is opened until a run). */
+    /**
+     * Close the local instance (a store is otherwise lazy: nothing is opened until a
+     * run). On a Quack endpoint the clients belong to the **shared** pool: they are
+     * not closed here, only returned — the pool retires idle ones on its own.
+     */
     async close(): Promise<void> {
         const db = this.#db;
         this.#db = null;
         this.#ready = null;
+        this.#ensured = null;
         if (db) { try { await db.close(); } catch { /* already gone */ } }
     }
 }

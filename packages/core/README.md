@@ -121,7 +121,15 @@ When `api.auth.enabled` is set, define `onLogin` / `onLogout` on the model. The 
 
 ## Health & metrics
 
-The server exposes a built-in **`GET /health`** endpoint (zero dependency) reporting live process metrics:
+`GET /health` is a public **liveness flag**: `{ "ok": true }`.
+
+The detailed metrics are a **dedicated route**, `GET /metrics`, mounted only when
+`server.metrics.token` (or `ANTEROS_METRICS_TOKEN`) is set, and rate-limited:
+
+```bash
+curl localhost:4000/metrics -H "x-metrics-token: $METRICS_TOKEN"
+# or -H "Authorization: Bearer $METRICS_TOKEN"
+```
 
 ```json
 {
@@ -154,7 +162,11 @@ The server exposes a built-in **`GET /health`** endpoint (zero dependency) repor
 | `pendingWebSockets` | Active WebSocket connections |
 | `cpu.percent` | % of a single core over the last sample window |
 
-With `reusePort`, each process exposes its **own** metrics — useful to see per-worker load.
+Without a token the route answers `404`; a missing or wrong token is `401 METRICS_UNAUTHORIZED`.
+
+With `reusePort`, the master exposes aggregated metrics on its supervision port (`PORT + 1`) at
+`GET /metrics` — bound to `127.0.0.1` by default, same token when configured. Its `GET /health` is a
+liveness flag.
 
 ## Cluster (reusePort + multiple processes)
 
@@ -212,6 +224,8 @@ Common options when calling `app.boot`:
 - `server.port`, `server.name`
 - `server.cors` — origins, credentials, headers, and methods
 - `server.ipRestriction` — allow/deny lists (Hono)
+- `server.metrics` — `{ token?, host? }`: protects `GET /metrics` (and the cluster `/metrics`), loopback bind by default
+- `server.telemetry` — OTLP export of agent runs (`{ endpoint, headers?, serviceName?, identifiers? }`); off unless set
 - `server.jwt` — secret and token lifetime
 
 ## Agents — built-in tools
@@ -230,6 +244,11 @@ export default define.Agent({
 - **File tools** (`read_file`, `write_file`, `edit_file`, `ls`, `grep`, `image`, `archive_file`) are confined
   to `builtinToolsOptions.root` — a `..` escape, an absolute path outside, or a symlink leading outside is refused
   with `BUILTIN_TOOL_PATH_ESCAPE`.
+- **Responses API** — `provider.protocol: 'openai-responses'` speaks `/v1/responses` (items, reasoning items, `text.format`, `store: true` + a `thread` for server-side state — persisted in the tenant memory); `'openai'` stays the default for compatible gateways.
+- **Hosted tools** — `provider.capabilities: { webSearch, fileSearch, codeExecution }` runs search/retrieval/code on the provider (Responses: all three; Anthropic: web search + code); results surface as `result.citations` / `result.artifacts`, nothing executes locally. `codeExecution: { collection }` stores downloadable artifacts in a file collection; `hostedPricing` feeds `usage.cost`.
+- **Schemas can be strict** — `provider.options.strict: true` normalizes every tool / structured-output schema
+  (all properties required, objects closed, optional fields nullable) and asks OpenAI for `strict: true`, with a
+  one-shot fallback for a gateway that refuses it; Anthropic keeps the schema advisory.
 - **`shell`, `bun` and `spawn` are not sandboxed**: they run with the process's own permissions, with the root
   as their `cwd`. Enable them only for an agent meant to act on the machine.
 - Every process call has a deadline (`timeoutMs`, default 30 s) and capped output; `read_file` caps at

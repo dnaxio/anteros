@@ -9,6 +9,7 @@ import { corsOptions } from "./cors";
 import { resolveClientIp } from "./clientIp";
 import { engineIo, io } from "./io";
 import { jwt } from "../utils/func";
+import { isTokenRevoked, revocationEnabled } from "../lib/tokenRevocation";
 import type { SocketAuthContext } from "../types/config";
 
 /**
@@ -112,6 +113,18 @@ export function registerSocketAuth(): void {
                 const result = await jwt.verify(token);
                 decoded = result.error ? null : (result.value as Record<string, unknown>);
                 expired = Boolean(result.expired);
+
+                // #66 — a revoked token is not a valid credential for the handshake
+                // (only when the app opted into the revocation check: nothing per
+                // handshake otherwise)
+                if (decoded) {
+                    const revocation = revocationEnabled();
+                    const claim = decoded['tenant'] ?? decoded['_tenant_'] ?? decoded['tenant_id'];
+                    if (revocation.enabled && typeof claim === 'string' && claim
+                        && await isTokenRevoked(claim, decoded, revocation.cacheTtlMs)) {
+                        decoded = null;
+                    }
+                }
             }
 
             const ctx: SocketAuthContext = {

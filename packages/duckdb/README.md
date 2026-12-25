@@ -153,8 +153,8 @@ whole `httpfs` client of the instance — Quack, S3, GCS — not just the remote
 | `connect()`                                 | Opens the local instance and attaches the remote. Idempotent, called for you.    |
 | `reattach()`                                | DETACH + ATTACH after a server restart; drops the schema caches.                  |
 | `exec(sql, values?)`                        | Runs one statement, returns `{ columns, types, rows, duration_ms }`. On an attached instance it runs **on the Quack server** (`quack_query_by_name`); `values` run in the client engine, inlined as SQL literals (Quack 2.0 cannot bind parameters on a remote catalog). |
-| `stream(sql, { signal? })`                  | The same statement, **in batches** (~2048 rows) — memory-safe reading of a big result. |
-| `stats`                                     | Live counters: `queries`, `errors`, `rows`, `written`, `reconnects`, `pendingWrites`, `uptimeMs`. |
+| `stream(sql, { signal?, values? })`         | The same statement, **in batches** (~2048 rows) — memory-safe reading of a big result. `values` binds like `exec(sql, values)`; a restarted server is re-attached and the open retried once. |
+| `stats`                                     | Live counters: `queries`, `errors`, `retries`, `rows`, `written`, `reconnects`, `pendingWrites`, `uptimeMs`. |
 | `transaction(fn)`                           | `BEGIN TRANSACTION` / `COMMIT` around `fn(tx)`, `ROLLBACK` on throw; `tx.exec` stays server-side. |
 | `createTable(table, columns?)`              | `CREATE TABLE IF NOT EXISTS` — on the attached remote when there is one.         |
 | `deleteTable(table)`                        | `DROP TABLE IF EXISTS` — on the attached remote when there is one.               |
@@ -480,12 +480,20 @@ for await (const batch of db.stream("SELECT id, data FROM events")) {
 
 - On an attached instance the statement still runs **on the server** (`quack_query_by_name`); only the
   result is consumed in chunks. No `LIMIT`/`OFFSET` pagination, one remote execution.
+- `values` binds `$1` / `$name` placeholders, exactly like `exec(sql, values)`: a local instance binds
+  them, an attached one inlines them as escaped literals and runs the statement in the client engine
+  (Quack 2.0 cannot carry parameters to a remote catalog).
 - Each batch is a `DuckdbBatch`: `{ index, columns, types, rows }`.
 - `batch.rows` carry **native** values (a `BIGINT` is a `bigint`, a `TIMESTAMP` a `DuckDBTimestampValue`) —
   no JSON conversion, unlike `exec()`. Convert in your loop if you need JSON-safe rows.
 - `break` out of the loop to stop early, or pass `{ signal }`: the native result is closed either way,
   releasing the connection.
 - The counters `stats.rows` include what a stream read, even when it stopped early.
+- A restarted server invalidates the attachment: like `exec`, the open is retried **once** after an
+  automatic `reattach()` (subject to `autoReattach`), because it fails before any row was read. A failure
+  **mid-stream**, once rows were yielded, is not retried — it surfaces with its `code`.
+- A bad statement throws a `DuckdbQuackError` (`DUCKDB_ERROR`, or the more specific code the engine
+  implies) and counts in `stats.errors`, like `exec`.
 
 ### Client pool
 
@@ -511,17 +519,27 @@ await pool.close();
 
 - `withClient()` returns the client even when the callback throws; callers past `size` wait instead of
   opening a new session.
+- Waiting is **bounded**: `acquireTimeoutMs` (default `30_000`, `0` = forever) fails a caller with
+  `DUCKDB_POOL_TIMEOUT`, `maxQueue` (default unbounded) refuses it up front with `DUCKDB_POOL_QUEUE_FULL`.
+  A single borrow can ask for its own bound: `withClient(work, { timeoutMs: 5_000 })`.
+- `idleTimeoutMs` (default `60_000`, `0` = never) closes a client nobody borrowed, **releasing its Quack
+  session** — an idle client otherwise holds a `quack_server_max_connections` slot for the life of the pool.
 - A client whose attachment was **invalidated** is re-attached before it goes back to the pool; one that is
   closed or cannot re-attach is dropped and replaced on the next call.
+- After an ordinary error the client is **probed** (`SELECT 1`) before it goes back: a session killed at
+  the transport level still reports `isConnected === true`, and would poison the next caller.
 - The pool does not retry the failed call: the error reaches you, with the client already made usable.
 - **Never close a borrowed client.** `await db.close()` inside `withClient` is a caller mistake — the pool
   notices the dead handle, drops it, and builds a replacement for the next caller (covered by a test).
 - **A pool needs a `url`.** Without one, the constructor throws `DuckdbQuackError` with
   `DUCKDB_POOL_REMOTE_REQUIRED`: it would otherwise open `size` independent local databases, each with its
   own memory catalog, instead of `size` clients of one database.
+- `close()` rejects every caller still waiting with `DUCKDB_CLOSED`.
 
 ```ts
 new DuckdbQuackPool({ size: 4 }); // throws: DUCKDB_POOL_REMOTE_REQUIRED
+
+new DuckdbQuackPool({ url, token, size: 4, maxQueue: 32, acquireTimeoutMs: 10_000, idleTimeoutMs: 60_000 });
 ```
 
 CRUD on the matching documents — the **`where` predicate is mandatory**: a non-empty SQL string. Omitted, blank,
@@ -919,7 +937,7 @@ const server = new DuckdbQuackServer({
   maxQueuedBatches: 64,              // backpressure of the server's own writes
   // closeTimeoutMs: 30_000,         // stop() gives up on a stuck write after this
   healthPort: 9495,                  // GET / → 200/503, for a load balancer or k8s
-  // backup: { directory: "./backups", every: "6h", keep: 14, onStart: true }, // scheduled snapshots (see Backups)
+  // backup: { directory: "./backups", every: "6h", keep: 14, onStart: true }, // "6h" or cron "0 0 * * 0" (see Backups)
 
   rebuildIndexesOnStart: ["hnsw"],   // replay every HNSW index before the port opens
   beforeStart: async (db) => {       // maintenance on the served database, before any client
@@ -1101,7 +1119,7 @@ const server = new DuckdbQuackServer({
     directory: "./backups", // required — created when missing
     format: "file",         // default; "export" for a portable dump
     keep: 14,               // snapshots kept; 0 = keep everything (default 7)
-    every: "6h",            // '15m', '1h', '24h'… or milliseconds (default '1h')
+    every: "6h",            // '15m', '1h', '24h'…, milliseconds, or a 5-field cron (default '1h')
     onStart: true,          // one snapshot as soon as the server runs (default false)
   },
 });
@@ -1113,14 +1131,36 @@ await server.backup({ format: "export" }); // overrides merge over the configura
 - `onStart` takes the first snapshot once the server is running — after `onReady`; the timer then fires every
   `every` (default `'1h'`). A tick is **skipped while a snapshot is in flight**, so a slow clone never stacks
   up.
+- `every` also accepts a **cron expression** (5 fields, no seconds, local time) — parsed and scheduled with
+  `Bun.cron`, so it requires the Bun runtime. It is validated at construction: a bad expression throws
+  `DUCKDB_BACKUP_INVALID` before a file or socket is opened. The job is unref'd, like the interval timer.
 - The timer is **unref'd**: a backup schedule never keeps the process alive by itself.
 - A failed snapshot goes to `onError` (or `console.error`) and the schedule continues; what succeeded is
   still rotated by `keep`.
-- `stop()` clears the timer and awaits a **scheduled** snapshot already in flight (best effort — its failure
-  is not rethrown), so a shutdown does not cut a clone in half. `start()` after a `stop()` re-arms the
-  schedule.
+- `stop()` clears the timer (or stops the cron job) and awaits a **scheduled** snapshot already in flight
+  (best effort — its failure is not rethrown), so a shutdown does not cut a clone in half. `start()` after
+  a `stop()` re-arms the schedule.
 - Without a configured `backup`, `server.backup({ directory })` still works: the directory is required, and
   its absence is `DUCKDB_BACKUP_INVALID`.
+
+Scheduled with cron — e.g. every Sunday at midnight:
+
+```ts
+const server = new DuckdbQuackServer({
+  token: process.env.QUACK_TOKEN!,
+  dbPath: "./data/analytics.duckdb",
+  backup: {
+    directory: "./backups",
+    every: "0 0 * * 0", // every Sunday at 00:00 (local time, minute granularity)
+    keep: 8,
+    onStart: true,
+  },
+});
+```
+
+Common expressions: `"0 0 * * 0"` (Sunday 00:00), `"0 0 * * 1"` (Monday 00:00), `"30 2 * * *"` (daily
+02:30), `"0 6 * * 1-5"` (weekdays 06:00), and the aliases `@daily` / `@weekly`. Durations keep their old
+meaning: `"6h"` and `"15m"` are intervals, `"900000"` (a plain number) is milliseconds.
 
 ### The `antd` CLI
 

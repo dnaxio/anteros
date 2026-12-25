@@ -295,7 +295,6 @@ describe("collection definitions — a definition that disappears mid-call", () 
                 () => "resolved",
                 (error: any) => error?.code,
             );
-            // One read for the guard, one for the method's own (checked) resolution.
             expect({ reads, code }).toEqual({ reads: 2, code: "COLLECTION_NOT_FOUND" });
         } finally {
             Object.defineProperty(cfg, "collections", { configurable: true, writable: true, value: saved });

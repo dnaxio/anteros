@@ -20,6 +20,7 @@ import type { HonoVariables } from "./env";
 import { joiToJsonSchema } from "../lib/jsonSchema";
 import { patterns } from "../lib/endpoints";
 import { evaluateAccess } from "./access";
+import { redactPayload } from "../lib/redact";
 
 // The Joi → JSON Schema converter is shared with the agent runtime — a tool
 // must look identical whether it is exposed over MCP or to a model.
@@ -70,6 +71,15 @@ function auditArgs(args: Record<string, any>): Record<string, any> {
             : value;
     }
     return out;
+}
+
+/**
+ * Arguments as they may appear in the **log file**: redacted first. `logger.file`
+ * has no redactor of its own — a client argument called `accessToken` or
+ * `clientSecret` used to reach the log in clear.
+ */
+function logArgs(args: Record<string, any>): Record<string, any> {
+    return redactPayload(auditArgs(args)) as Record<string, any>;
 }
 
 /**
@@ -172,7 +182,7 @@ function buildServer(
 
         const { error, value } = tool.inputSchema.validate(raw, { allowUnknown: false });
         if (error) {
-            logger.file('warn', 'MCP tools/call', { method: 'tools/call', tenant: tenantId, tool: req.params.name, args: raw, error: 'invalid arguments', duration: ms(start) });
+            logger.file('warn', 'MCP tools/call', { method: 'tools/call', tenant: tenantId, tool: req.params.name, args: logArgs(raw), error: 'invalid arguments', duration: ms(start) });
             return {
                 content: [{ type: 'text' as const, text: `Invalid arguments: ${error.message}` }],
                 isError: true,
@@ -188,7 +198,7 @@ function buildServer(
                 api: createApi(rest),
             });
             const isError = !!(result as any)?.isError;
-            logger[isError ? 'warn' : 'info']('MCP tools/call', { method: 'tools/call', tenant: tenantId, tool: req.params.name, args: value, isError, duration: ms(start) });
+            logger[isError ? 'warn' : 'info']('MCP tools/call', { method: 'tools/call', tenant: tenantId, tool: req.params.name, args: logArgs(value), isError, duration: ms(start) });
             await auditMcp(
                 rest, "mcp.tools/call", collection, { args: auditArgs(value) }, start,
                 isError ? { message: "the tool reported an error", code: "MCP_TOOL_ERROR" } : undefined,
@@ -197,7 +207,7 @@ function buildServer(
             const text = typeof result === 'string' ? result : JSON.stringify(result);
             return { content: [{ type: 'text' as const, text }] };
         } catch (err: any) {
-            logger.file('warn', 'MCP tools/call', { method: 'tools/call', tenant: tenantId, tool: req.params.name, args: value, error: err?.message ?? 'unknown', duration: ms(start) });
+            logger.file('warn', 'MCP tools/call', { method: 'tools/call', tenant: tenantId, tool: req.params.name, args: logArgs(value), error: err?.message ?? 'unknown', duration: ms(start) });
             await auditMcp(rest, "mcp.tools/call", collection, { args: auditArgs(value) }, start, {
                 message: err?.message ?? "unknown",
                 code: err?.code ?? "MCP_TOOL_ERROR",
@@ -272,7 +282,7 @@ function buildServer(
                 params: matched.params,
                 uri,
             });
-            logger.file('MCP resources/read', { method: 'resources/read', tenant: tenantId, uri, resource: matched.resource.name, params: matched.params, duration: ms(start) });
+            logger.file('MCP resources/read', { method: 'resources/read', tenant: tenantId, uri, resource: matched.resource.name, params: redactPayload(matched.params), duration: ms(start) });
             await auditMcp(rest, "mcp.resources/read", collection, input, start);
             return result;
         } catch (err: any) {

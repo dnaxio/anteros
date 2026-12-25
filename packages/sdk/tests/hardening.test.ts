@@ -37,16 +37,17 @@ describe("token storage is scoped to server + tenant (#A)", () => {
             removeItem: (key: string) => void store.delete(key),
         };
 
-        const a = new Anteros({ server: "https://api.test", tenant: "t1" });
+        // #71 — persistence is opt-in: `persist: true` restores the localStorage behaviour
+        const a = new Anteros({ server: "https://api.test", tenant: "t1", token: { persist: true } });
         a.setToken("token-a");
 
-        expect(new Anteros({ server: "https://api.test", tenant: "t2" }).getToken()).toBeUndefined();
-        expect(new Anteros({ server: "https://other.test", tenant: "t1" }).getToken()).toBeUndefined();
-        expect(new Anteros({ server: "https://api.test", tenant: "t1" }).getToken()).toBe("token-a");
+        expect(new Anteros({ server: "https://api.test", tenant: "t2", token: { persist: true } }).getToken()).toBeUndefined();
+        expect(new Anteros({ server: "https://other.test", tenant: "t1", token: { persist: true } }).getToken()).toBeUndefined();
+        expect(new Anteros({ server: "https://api.test", tenant: "t1", token: { persist: true } }).getToken()).toBe("token-a");
 
         // Clearing removes only that tenant's entry
         a.clearToken();
-        expect(new Anteros({ server: "https://api.test", tenant: "t1" }).getToken()).toBeUndefined();
+        expect(new Anteros({ server: "https://api.test", tenant: "t1", token: { persist: true } }).getToken()).toBeUndefined();
     });
 
     it("does not throw when storage is denied (private mode / quota)", () => {
@@ -56,10 +57,28 @@ describe("token storage is scoped to server + tenant (#A)", () => {
             removeItem: () => { throw new Error("denied"); },
         };
 
-        const client = new Anteros({ server: "https://api.test", tenant: "t1" });
+        const client = new Anteros({ server: "https://api.test", tenant: "t1", token: { persist: true } });
         expect(() => client.setToken("token")).not.toThrow();
         expect(() => client.clearToken()).not.toThrow();
         expect(client.getToken()).toBeUndefined();
+    });
+
+    it("keeps the token in memory only by default (#71)", () => {
+        const store = new Map<string, string>();
+        (globalThis as any).localStorage = {
+            getItem: (key: string) => store.get(key) ?? null,
+            setItem: (key: string, value: string) => void store.set(key, value),
+            removeItem: (key: string) => void store.delete(key),
+        };
+
+        const client = new Anteros({ server: "https://api.test", tenant: "t1" });
+        client.setToken("token-a");
+
+        // nothing written to localStorage, the client still holds the token
+        expect(store.size).toBe(0);
+        expect(client.getToken()).toBe("token-a");
+        // another client does not pick it up
+        expect(new Anteros({ server: "https://api.test", tenant: "t1" }).getToken()).toBeUndefined();
     });
 });
 

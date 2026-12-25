@@ -116,6 +116,41 @@ describe("audit — DuckDB mirror", () => {
         expect(stored.operation.input.password).toBe("[redacted]");
     }, 30_000);
 
+    it("mirrors into a Quack server through the shared pool", async () => {
+        const { DuckdbQuackServer } = await import("@anteros/duckdb");
+        const { quackPool } = await import("../lib/quackPool");
+        const token = "audit-pool-token";
+        const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() { /* nothing */ } } });
+        const port = probe.port;
+        probe.stop(true);
+
+        const server = new DuckdbQuackServer({ port, token, disableSsl: true });
+        await server.start();
+        const tenant: any = {
+            id: "audit-remote",
+            audit: { quack: { url: server.listenUri, token, table: "audit_remote", ttl: false } },
+        };
+        try {
+            await writeAuditQuack(tenant, [{
+                operation: { action: "pooled", collection: "invoices" },
+                ts: new Date(),
+            }], { flush: true });
+
+            // The mirror wrote through a pooled client — not an instance of its own.
+            const pool = await quackPool(server.listenUri, token);
+            expect(pool.created).toBeLessThanOrEqual(pool.size);
+            expect((await server.stats()).connections).toBe(1);
+
+            const found = await server.db.exec(
+                `SELECT json_extract_string(data, '$.operation.action') AS action FROM audit_remote`,
+            );
+            expect(found.rows).toEqual([{ action: "pooled" }]);
+        } finally {
+            await stopAuditQuack();
+            await server.stop();
+        }
+    }, 30_000);
+
     it("arms the purge only once the table exists (a fresh mirror logs no error)", async () => {
         const errors: Error[] = [];
         const tenant: any = cfg.tenants?.find((t) => t.id === TENANT);

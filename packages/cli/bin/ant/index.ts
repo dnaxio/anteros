@@ -12,6 +12,7 @@ import type { Command, OptionKey } from "./types.ts"
 import { create } from "./commands/create.ts"
 import { dev } from "./commands/dev.ts"
 import { doctor } from "./commands/doctor.ts"
+import { migrate, migrateStatus, migrateRollback } from "./commands/migrate.ts"
 
 const manifest = (await Bun.file(join(import.meta.dir, "..", "..", "package.json")).json()) as {
   version?: string
@@ -85,6 +86,73 @@ ${c.bold("Options:")}
 ${c.bold("Examples:")}
   anteros dev
   anteros dev src/main.ts --no-watch
+`,
+  },
+
+  migrate: {
+    run: migrate,
+    summary: "Apply the pending data migrations",
+    usage: "anteros migrate [entry] [options]",
+    flags: ["entry", "dry", "to", "tenant"],
+    help: `
+${c.bold("anteros migrate")} — apply the pending data migrations
+
+${c.bold("Usage:")}
+  anteros migrate [entry] [options]
+
+${c.bold("Options:")}
+  -e, --entry <file>      Entrypoint to run (default: index.ts)
+      --dry               Show the plan without touching the data
+      --to <name>         Stop after this migration (inclusive)
+  -t, --tenant <id>       Restrict to one tenant (or a comma-separated list)
+
+${c.bold("Notes:")}
+  A migration is \`{tenant.dir}/migrations/**/*.migration.ts\` — \`define.Migration({ name, up, down })\`.
+  Each one runs once: its name is recorded in \`_migrations_\` per tenant.
+
+${c.bold("Examples:")}
+  anteros migrate
+  anteros migrate --dry
+  anteros migrate --tenant v1
+`,
+  },
+
+  "migrate:status": {
+    run: migrateStatus,
+    summary: "List the migrations: applied / pending",
+    usage: "anteros migrate:status [entry] [options]",
+    flags: ["entry", "tenant"],
+    help: `
+${c.bold("anteros migrate:status")} — list the migrations: applied / pending
+
+${c.bold("Usage:")}
+  anteros migrate:status [entry] [options]
+
+${c.bold("Options:")}
+  -e, --entry <file>      Entrypoint to run (default: index.ts)
+  -t, --tenant <id>       Restrict to one tenant (or a comma-separated list)
+`,
+  },
+
+  "migrate:rollback": {
+    run: migrateRollback,
+    summary: "Undo the last applied migration",
+    usage: "anteros migrate:rollback [entry] [options]",
+    flags: ["entry", "dry", "steps", "tenant"],
+    help: `
+${c.bold("anteros migrate:rollback")} — undo the last applied migration
+
+${c.bold("Usage:")}
+  anteros migrate:rollback [entry] [options]
+
+${c.bold("Options:")}
+  -e, --entry <file>      Entrypoint to run (default: index.ts)
+      --dry               Show what would be reverted, without touching the data
+      --steps <n>         How many migrations to undo (default 1)
+  -t, --tenant <id>       Restrict to one tenant (or a comma-separated list)
+
+${c.bold("Notes:")}
+  A migration without \`down\` cannot be rolled back: the command stops with an error.
 `,
   },
 

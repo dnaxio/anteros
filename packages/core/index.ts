@@ -22,6 +22,9 @@ import { builtinToolsFor, BUILTIN_TOOL_NAMES } from "./lib/builtinTools";
 import { startReplication, stopReplication, replicationNow, getReplicationState, resetReplication, seedReplication } from "./database/replication";
 import { tasks } from "./lib/task";
 import { sockets } from "./lib/sockets";
+import { state } from "./lib/asyncContextStorage";
+import { piiGuardrail, injectionGuardrail, moderationGuardrail, nativeGuardrails } from "./lib/guardrails";
+import { migrations } from "./lib/migrations";
 const cache = {
     useMemoryCache,
     useFilesystemCache,
@@ -38,6 +41,12 @@ const replication = {
 const app = {
     boot: bootApp
 }
+const guardrails = {
+    pii: piiGuardrail,
+    injection: injectionGuardrail,
+    moderation: moderationGuardrail,
+    create: nativeGuardrails,
+}
 
 export {
     define,
@@ -51,13 +60,24 @@ export {
     logger,
     tasks,
     sockets,
+    state,
     Agent,
     agents,
     evaluateAgent,
     endpoints,
     builtinToolsFor,
     BUILTIN_TOOL_NAMES,
+    guardrails,
+    migrations,
 }
+
+export type {
+    PiiGuardrailOptions,
+    PiiType,
+    InjectionGuardrailOptions,
+    ModerationGuardrailOptions,
+    NativeGuardrailsOptions,
+} from "./lib/guardrails";
 
 export type {
     AgentMemoryContext,
@@ -89,4 +109,18 @@ export type {
     TaskUpdate,
 } from "./types/task";
 
+export type {
+    MigrationConfig,
+    MigrationContext,
+    MigrationRunOptions,
+    MigrationRunResult,
+    MigrationRollbackOptions,
+    MigrationRollbackResult,
+    MigrationStatus,
+    MigrationState,
+    MigrationsConfig,
+} from "./types/migration";
+
 export type { WebSocketContext, WebSocketHandler } from "./types/websocket";
+
+export type { StateToken } from "./lib/asyncContextStorage";

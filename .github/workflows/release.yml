@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Show what would be published, publish nothing"
+        type: boolean
+        default: true
+
+# Publishing a package and creating the GitHub release need both.
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release — publish @anteros/*
+    runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: The tag matches `@anteros/core`'s version
+        # A `v0.0.53` tag that does not match the package versions would publish the
+        # wrong thing under the right name.
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          core=$(bun -e 'console.log((await Bun.file("packages/core/package.json").json()).version)')
+          if [ "$tag" != "$core" ]; then
+            echo "::error::tag v$tag does not match @anteros/core@$core — bump the packages or move the tag"
+            exit 1
+          fi
+          echo "tag v$tag matches @anteros/core@$core"
+
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Tests
+        run: bun run test
+
+      - name: Configure npm auth
+        # `bun publish` reads the token from `.npmrc` (or NPM_CONFIG_TOKEN).
+        run: echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > .npmrc
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish
+        # Idempotent: a version already on npm is skipped (a re-run finishes a partial publish).
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            bun run scripts/release.ts --dry-run
+          else
+            bun run scripts/release.ts
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: GitHub release
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true

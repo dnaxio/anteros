@@ -45,6 +45,11 @@ const FLAGS: Record<string, FlagDef> = {
   "--entry": { key: "entry", kind: "string" },
   "--watch": { key: "watch", kind: "boolean", value: true },
   "--no-watch": { key: "watch", kind: "boolean", value: false },
+
+  // migrate
+  "--dry": { key: "dry", kind: "boolean", value: true },
+  "--to": { key: "to", kind: "string" },
+  "--steps": { key: "steps", kind: "number" },
 }
 
 /** Options every command accepts. */
@@ -138,6 +143,9 @@ function buildOptions(raw: RawOptions): Options {
   if (raw.git !== undefined) opts.git = raw.git === true
   if (raw.entry !== undefined) opts.entry = String(raw.entry)
   if (raw.watch !== undefined) opts.watch = raw.watch === true
+  if (raw.dry !== undefined) opts.dry = raw.dry === true
+  if (raw.to !== undefined) opts.to = String(raw.to)
+  if (raw.steps !== undefined) opts.steps = Number(raw.steps)
 
   return opts
 }

@@ -39,6 +39,26 @@ export type ServerConfig = {
         /**
          * HTTP transport limits.
          */
+        /**
+         * Data migrations — `{tenant.dir}/migrations/**\/*.migration.ts`.
+         *
+         * A declarative `fields` covers what a field can express; a migration
+         * covers what must be **done to existing documents** (rename a field,
+         * backfill a value, repair a batch). Each one runs **once** per tenant —
+         * its name is recorded in `_migrations_`.
+         */
+        migrations?: {
+            /**
+             * Apply the pending migrations during boot, before the server listens
+             * (default: `false` — run `anteros migrate` explicitly instead). A failing
+             * migration aborts the boot, like a `beforeBoot` failure.
+             */
+            auto?: boolean;
+            /** Collection holding the applied migrations (default `_migrations_`). */
+            collection?: string;
+            /** Lock TTL of a migration run, in ms (default 60 000) — one run at a time, even in a cluster. */
+            lockTtlMs?: number;
+        };
         http?: {
             /**
              * Close a connection that stays inactive for this many **seconds**
@@ -185,6 +205,39 @@ export type ServerConfig = {
             allowList?: IPRestrictionRule[];
         }
         /**
+         * Health & metrics exposure (#54). `GET /health` is a public liveness flag;
+         * the detailed metrics live on `GET /metrics`, which is mounted **only**
+         * when a token is configured.
+         */
+        metrics?: {
+            /**
+             * Bearer token (also accepted as `x-metrics-token`) for
+             * `GET /metrics` and the cluster supervision `/metrics`. Falls back
+             * to `ANTEROS_METRICS_TOKEN`. Unset → the details route answers `404`.
+             */
+            token?: string;
+            /**
+             * Interface the cluster supervision server binds (default `'127.0.0.1'`).
+             * Set `'0.0.0.0'` only when a token is configured and the port is guarded.
+             */
+            host?: string;
+        }
+        /**
+         * **OpenTelemetry export** — one span per run, step, model call and tool call,
+         * POSTed as OTLP/HTTP JSON. Off unless `endpoint` is set; no prompt or tool
+         * content is exported.
+         */
+        telemetry?: {
+            /** OTLP/HTTP traces endpoint, e.g. `http://collector:4318/v1/traces`. */
+            endpoint?: string;
+            /** Extra headers (collector auth). */
+            headers?: Record<string, string>;
+            /** `service.name` resource attribute (default `server.name` or `anteros`). */
+            serviceName?: string;
+            /** Export `thread` / `resource` identifiers as attributes (default `false`). */
+            identifiers?: boolean;
+        }
+        /**
          * The **Socket.IO** path (`/socket.io/`) — served by the Bun engine
          * *before* Hono, so the API middlewares do not run there (#60).
          *
@@ -241,13 +294,44 @@ export type ServerConfig = {
             /** Expected `aud` — same contract as `issuer` (a string or a list). */
             audience?: string | string[];
             /**
-             * Reject a token that carries **no tenant claim** (default `false`).
+             * Require a **tenant claim** on every tenant-scoped path (default `true`).
              *
              * Tokens issued by the login action always carry `tenant` (the claim is
-             * injected by the framework). Legacy tokens issued before that change have
-             * no claim: set this to `true` once they have expired to require one.
+             * injected by the framework). A valid token **without** the claim is refused
+             * with `401 TENANT_CLAIM_REQUIRED` — that covers a token signed outside the
+             * login wrapper (`jwt.sign` in a script/service) and a legacy token. Set it
+             * to `false` only when a client you cannot re-login still presents one.
              */
             requireTenantClaim?: boolean;
+            /**
+             * Honour the revocation records at request time (#66) — a token recorded in
+             * `_revoked_` (`logout`, `jwt.revoke`, `api.tokens.revoke*`) answers
+             * `401 TOKEN_REVOKED`. **Off by default**: each authenticated request then
+             * costs one keyed lookup, so it is the app's call — enable it here, or plug
+             * your own check with `onVerify`.
+             *
+             * `{ cacheTtlMs }` caches a **"not revoked"** answer for that many ms (a
+             * revoked answer is never cached as valid). A revoked token can therefore
+             * stay usable for up to `cacheTtlMs` — default `0` (check every request).
+             */
+            revocation?: boolean | { enabled?: boolean; cacheTtlMs?: number };
+            /**
+             * Called **after** the token verified, on a tenant-scoped path (not
+             * `login` / `logout`). Return `false` (or throw) to reject the request with
+             * `401 TOKEN_REJECTED` — your own revocation store, a deny-list in Redis, a
+             * session table, a device check… Unset → nothing is called.
+             */
+            onVerify?: (ctx: TokenVerifyContext) => boolean | Promise<boolean>;
+            /**
+             * Name of the cookie that carries the JWT when the request has **no**
+             * `Authorization` header (#68) — e.g. `'auth_token'` to make
+             * `cookies.set('auth_token', token)` from `onLogin` a real session cookie.
+             *
+             * **None by default**: the cookie is never read. The header always wins when
+             * both are present. A cookie session is an app choice — pair it with
+             * `sameSite: 'strict'` (the framework's default is `'lax'`) to keep CSRF out.
+             */
+            cookie?: string | false;
         }
         rateLimit?: {
             enabled?: boolean;
@@ -267,6 +351,26 @@ export type ServerConfig = {
             login?: {
                 windowMs?: number;
                 max?: number;
+                /**
+                 * Per-account lockout after repeated failed logins (#67) — complements the
+                 * per-IP limiter above: a distributed attack (many IPs, one account) hits a
+                 * counter keyed by (tenant, collection, identifier) instead of the IP.
+                 *
+                 * `maxAttempts` failures inside `windowMs` → the account answers
+                 * `429 LOGIN_LOCKED` with `Retry-After` for `lockoutMs` (doubled on each
+                 * consecutive lock, capped at 24 h) until a login succeeds. `false` turns it
+                 * off; it is on by default and disabled with `rateLimit.enabled: false`.
+                 */
+                lockout?: boolean | {
+                    /** Failed attempts before the lock (default: 5) */
+                    maxAttempts?: number;
+                    /** Window in which failures are counted (default: 15 min) */
+                    windowMs?: number;
+                    /** Base lockout duration (default: 15 min) — doubles per consecutive lock, max 24 h */
+                    lockoutMs?: number;
+                    /** Payload field holding the account identifier (default: auto — email, username, phone…) */
+                    identifierField?: string;
+                };
             };
         };
         logging?: {
@@ -365,6 +469,24 @@ export type SocketAuthContext = {
     query: Record<string, any>;
     /** The address of the handshake, as the engine sees it. */
     address: string | null;
+};
+
+/**
+ * Context of `server.jwt.onVerify` — called after the token verified, on a
+ * tenant-scoped path (`login` / `logout` excluded). Return `false` (or throw) to
+ * reject the request: `401 TOKEN_REJECTED`.
+ */
+export type TokenVerifyContext = {
+    /** Raw token, as it was presented (`Authorization: Bearer …`). */
+    token: string;
+    /** Verified claims (`sub`, `jti`, `exp`, `iat`, `tenant`, …). */
+    decoded: Record<string, unknown>;
+    /** Tenant of the URL — what `tenantId` is for this request. */
+    tenant: string;
+    /** Request path (`/api/:tenant/...`). */
+    path: string;
+    /** HTTP method. */
+    method: string;
 };
 
 export type Config = ServerConfig & {

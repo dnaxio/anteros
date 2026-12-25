@@ -25,7 +25,7 @@ beforeAll(async () => {
     await syncVars();
 
     rest = new useRest({ internal: false, tenant_id: TENANT });
-    token = await jwt.sign({ sub: "vars-tester" });
+    token = await jwt.sign({ sub: "vars-tester", tenant: TENANT });
     const app = createApp();
     server = Bun.serve({ port: 0, fetch: app.fetch });
     url = server.url.href.replace(/\/$/, "");

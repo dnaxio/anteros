@@ -61,6 +61,7 @@ function safePublicConfig() {
         collections: (cfg.collections ?? []).map(c => ({
             _tenant_: c._tenant_,
             slug: c.slug,
+            description: c.description,
             type: c.type,
             actions: [
                 'insertOne', 'insertMany', 'updateOne', 'updateMany',
@@ -93,6 +94,7 @@ function safePublicConfig() {
         fileCollections: (cfg.fileCollections ?? []).map(fc => ({
             _tenant_: fc._tenant_,
             slug: fc.slug,
+            description: fc.description,
             fields: (fc.fields ?? []).map(f => ({
                 name: f.name,
                 type: f.type,

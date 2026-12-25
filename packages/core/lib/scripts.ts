@@ -97,6 +97,7 @@ async function runScripts() {
         await asyncContextStorage.run(new Map(), async () => {
             requestCtxStorage.set('trace', { id: crypto.randomUUID() })
             requestCtxStorage.set('internal', true)
+            requestCtxStorage.set('tenant_id', tenant.id)
             const rest = new useRest({ tenant_id: tenant.id })
             await script.exec({
                 rest,

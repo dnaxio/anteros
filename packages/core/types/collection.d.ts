@@ -27,9 +27,44 @@ export type CollectionActionContext = {
 
 /** A custom action on a collection — `define.Action(fn)`. */
 export type CollectionAction = (ctx: CollectionActionContext) => Promise<any>;
+
+/**
+ * One key of a declared index — several entries make a **compound** index.
+ * The values are Mongo index kinds: `1` / `-1`, `'text'`, `'hashed'`,
+ * `'2dsphere'`, `'2d'`.
+ */
+export type CollectionIndexKey = Record<string, 1 | -1 | "text" | "hashed" | "2dsphere" | "2d">;
+
+/**
+ * An index declared on a collection — compound key, unique, sparse, TTL…
+ * Created at boot like the field indexes, and **only when missing** (same name
+ * or same key pattern). A declared index wins over a field index that would
+ * have the same keys.
+ *
+ * @example
+ * ```ts
+ * indexes: [
+ *   { key: { tenantId: 1, status: 1, createdAt: -1 } },
+ *   { key: { tenantId: 1, email: 1 }, unique: true, name: "tenant_email" },
+ * ]
+ * ```
+ */
+export type CollectionIndex = {
+    key: CollectionIndexKey;
+    /** Explicit name — defaults to Mongo's `field_1_field_-1` */
+    name?: string;
+    unique?: boolean | 1 | 0;
+    sparse?: boolean | 1 | 0;
+    /** TTL, in seconds — the document expires after this delay */
+    expireAfterSeconds?: number;
+    partialFilterExpression?: Record<string, any>;
+};
+
 export type Collection = {
     type?: "document" | "file";
     slug: string;
+    /** Optional human-readable description of the collection (same as `Field.description`, exposed in the public config) */
+    description?: string;
     studio?: {
         label?: string;
         info?: string;
@@ -39,6 +74,12 @@ export type Collection = {
         afterOperation?: HooksCollection['afterOperation'];
     },
     fields: Field[];
+    /**
+     * Extra indexes — compound keys, unique constraints, TTL, partial filters —
+     * beyond the per-field `index` / `unique` / `indexOptions`. Created at boot,
+     * only when missing.
+     */
+    indexes?: CollectionIndex[];
     api?: {
         access?: ApiAccess,
         auth?: {

@@ -203,7 +203,7 @@ function readTextFile(options: Resolved, path: string): string {
     return text;
 }
 
-function walk(base: string, pattern: string): string[] {
+function walk(resolved: Resolved, base: string, pattern: string): string[] {
     const files: string[] = [];
     try {
         const glob = new Bun.Glob(pattern);
@@ -211,7 +211,13 @@ function walk(base: string, pattern: string): string[] {
             if (files.length >= MAX_SCAN_FILES) break;
             const parts = entry.split(sep);
             if (parts.some((part) => IGNORED_DIRS.has(part))) continue;
-            try { if (statSync(entry).isFile()) files.push(entry); } catch { /* vanished */ }
+            // A symlink *file* can still point outside the workspace — `statSync`
+            // follows it, so check the real path like every path-taking tool.
+            try {
+                const real = realpathSync(entry);
+                if (!isInside(resolved.realRoot, real) && !isInside(resolved.root, real)) continue;
+                if (statSync(entry).isFile()) files.push(entry);
+            } catch { /* vanished */ }
         }
     } catch { /* an empty/missing directory scans to nothing */ }
     return files;
@@ -341,7 +347,7 @@ export function builtinToolsFor(
                     entries.push(`${relativeTo(resolved, entry)}${statSync(entry).isDirectory() ? "/" : ""}`);
                 }
             } else if (input.recursive) {
-                for (const entry of walk(base, "**/*")) {
+                for (const entry of walk(resolved, base, "**/*")) {
                     if (entries.length >= MAX_LIST) break;
                     entries.push(relativeTo(resolved, entry));
                 }
@@ -364,7 +370,7 @@ export function builtinToolsFor(
         readOnly: true,
         description: "Search the workspace for a regular expression (or a fixed string). Returns `file:line: text` matches.",
         inputSchema: Joi.object({
-            pattern: Joi.string().required().description("Regular expression, or a literal string when `fixed` is set"),
+            pattern: Joi.string().max(500).required().description("Regular expression, or a literal string when `fixed` is set"),
             path: Joi.string().default(".").description("Directory to search, relative to the workspace root"),
             glob: Joi.string().default("**/*").description("Files to scan"),
             ignore_case: Joi.boolean().default(false),
@@ -385,7 +391,7 @@ export function builtinToolsFor(
 
             const matches: string[] = [];
             const limit = input.max_results ?? MAX_MATCHES;
-            for (const file of walk(base, input.glob ?? "**/*")) {
+            for (const file of walk(resolved, base, input.glob ?? "**/*")) {
                 if (matches.length >= limit) break;
                 let size = 0;
                 try { size = statSync(file).size; } catch { continue; }

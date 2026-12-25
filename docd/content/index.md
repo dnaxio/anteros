@@ -72,6 +72,14 @@ DuckDB over Quack: client/server, the `antd` CLI, JSON tables, full-text and vec
 #default
 Typed client for the REST API, files, agents and realtime.
 ::
+
+::prose-card{title="@anteros/mdb" to="/docs/mdb/overview"}
+#icon
+  ::package-icon{name="mdb"}
+  ::
+#default
+MongoDB 8.x on Debian and Ubuntu: install, config, replica set, TLS, backups, deploy over ssh.
+::
 ::
 
 ::landing-cta{:title='"Ready to build?"' :description='"Create your first Anteros project in seconds."' :primary='{"label":"Quick Start","href":"/docs/getting-started/quick-start","icon":"lucide:rocket"}' :secondary='{"label":"Explore the docs","href":"/docs/reference/configuration","icon":"lucide:book-open"}'}

@@ -11,6 +11,33 @@ import fs from "fs/promises";
 import { createReadStream, existsSync, mkdirSync } from "fs";
 import { ObjectId } from "mongodb";
 
+// ─── Filename safety ────────────────────────────────────────────────────────
+
+/**
+ * The stored extension is `path.extname(file.name)` — and a multipart filename
+ * is client-controlled: `"a.png\n!id\n"` used to keep the LF (`path.extname`
+ * returns `".png\n!id\n"`), which then landed in an `sftp` script (a `!id` line
+ * is a local shell command) and in `Content-Disposition`. Only a plain
+ * alphanumeric extension is kept; everything else is dropped.
+ */
+const SAFE_EXTENSION = /^\.[A-Za-z0-9]{1,16}$/;
+
+export function safeFileExtension(name: string): string {
+  const ext = path.extname(String(name ?? ''));
+  return SAFE_EXTENSION.test(ext) ? ext : '';
+}
+
+/** A filename or path fragment that is safe inside a single-line `sftp` script. */
+function isSftpSafe(value: string): boolean {
+  return !/[\r\n"\\]/.test(value);
+}
+
+/** Quote one path for the `sftp` batch script — a newline is refused, never escaped. */
+function sftpQuote(value: string): string {
+  if (!isSftpSafe(value)) throw new Error('Unsafe value for sftp script');
+  return `"${value}"`;
+}
+
 // ─── Storage Interface ──────────────────────────────────────────────────────
 
 export type FileResult = {
@@ -56,7 +83,7 @@ export function createDiskStorage(baseDir?: string): FileStorage {
       const { subpath } = meta;
       const dir = subpath ? path.join(root, subpath) : path.join(root, tenant_id, collection);
       await fs.mkdir(dir, { recursive: true });
-      const ext = path.extname(file.name) || '';
+      const ext = safeFileExtension(file.name);
       const filename = `${meta.id}${ext}`;
       const filepath = path.join(dir, filename);
       const buffer = await file.arrayBuffer();
@@ -102,7 +129,7 @@ export function createS3Storage(config: S3Config): FileStorage {
   return {
     async save(tenant_id, collection, file, meta) {
       const { subpath } = meta;
-      const ext = path.extname(file.name) || '';
+      const ext = safeFileExtension(file.name);
       const filename = `${meta.id}${ext}`;
       const key = subpath ? `${subpath}/${filename}` : `${tenant_id}/${collection}/${filename}`;
       const buffer = await file.arrayBuffer();
@@ -355,7 +382,7 @@ export async function handleUpload(options: UploadOptions): Promise<FileResult> 
   }
 
   // Save the physical file to storage
-  const ext = path.extname(file.name);
+  const ext = safeFileExtension(file.name);
   const filename = `${_id}${ext}`;
   const storage = getStorageForCollection(collection, tenant_id);
   const subpath = col.storage?.path || undefined;
@@ -635,8 +662,15 @@ async function replicateToSFTP(target: ReplicateTarget, sourcePath: string, file
 
   args.push(`${username}@${host}`);
 
+  // The batch script is one `put` line: a newline in the filename or the remote
+  // path would start a new sftp command (`!cmd` runs a local shell command).
+  const remoteTarget = remotePath ? `${remotePath}/${filename}` : filename;
+  if (!isSftpSafe(filename) || !isSftpSafe(remotePath) || /[\r\n]/.test(localPath)) {
+    throw new Error('Unsafe path for sftp replication');
+  }
+
   const result = await Bun.spawn(args, {
-    stdin: Buffer.from(`put "${localPath}" "${remotePath}/${filename}"\nquit\n`),
+    stdin: Buffer.from(`put ${sftpQuote(localPath)} ${sftpQuote(remoteTarget)}\nquit\n`),
   });
   await result.exited;
 }

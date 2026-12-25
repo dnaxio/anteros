@@ -59,9 +59,23 @@ export type Lifecycle = {
     /**
      * Blocking — runs after databases are connected and collections are loaded,
      * before replication starts and before the HTTP server listens. Ideal for
-     * migrations, seeding, warmup. Throwing aborts the boot.
+     * migrations, seeding, warmup. A throw or a timeout aborts the boot unless
+     * `beforeBootOnError` is `'skip'`.
      */
     beforeBoot?: (ctx: LifecycleBootContext) => Promise<void> | void;
+    /**
+     * Max time (ms) allowed for `beforeBoot` before it fails as a timeout
+     * (default `0` — unlimited). Set it so a hook waiting on a dead service
+     * cannot block the boot forever.
+     */
+    beforeBootTimeout?: number;
+    /**
+     * What a failing (throwing or timed-out) `beforeBoot` does (default
+     * `'abort'`): `'abort'` stops the whole boot — no tenant serves data that
+     * a migration did not finish. `'skip'` logs the failure and boots the other
+     * tenants anyway — for independent tenants sharing one process.
+     */
+    beforeBootOnError?: "abort" | "skip";
     /**
      * Runs once the server is listening (after `Bun.serve`). Ideal for
      * notifications and cache warming. Errors are logged, never fatal.

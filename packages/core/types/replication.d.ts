@@ -120,8 +120,18 @@ export type ReplicationState = {
      */
     resumeToken?: any;
     status: ReplicationStatus;
+    /**
+     * `true` once the initial backfill pass finished. A failed backfill leaves it
+     * `false`: the watcher then keeps retrying the backfill (resuming from `cursor`)
+     * instead of opening the stream beside it and leaving a permanent hole.
+     */
+    backfillDone?: boolean;
     lastRunAt: Date | null;
     lastError: string | null;
+    /** Cluster time of the last change-stream event applied (null until the first). */
+    lastEventAt?: Date | null;
+    /** `Date.now() - lastEventAt` sampled at the last state flush — the stream lag. */
+    lagMs?: number | null;
     stats: ReplicationStats;
     /** PID of the process that ran this replication (`reusePort` / forked workers) */
     pid?: number;

@@ -35,6 +35,13 @@ export type RestRequestOptions = {
     useCache?: boolean;
 };
 
+/**
+ * `fetch` credentials mode — the values of the Fetch standard. Declared here
+ * because the SDK types do not pull the DOM lib: `RequestCredentials` is only
+ * global with `"DOM"` in `lib` (the `lib: ["ESNext"]` of this package has none).
+ */
+export type RequestCredentials = "include" | "omit" | "same-origin";
+
 export type RestClientOptions = {
     server: string;
     tenant: string;
@@ -44,6 +51,11 @@ export type RestClientOptions = {
     /** Default request timeout in ms (default: 30 000; `0` disables it). */
     timeoutMs?: number;
     token?: {
+        /**
+         * Save the token in `localStorage` (default: **false** — in-memory only).
+         * A token in `localStorage` is readable by any script of the origin: one XSS
+         * steals it for its whole lifetime. Opt in when that trade-off is acceptable.
+         */
         persist?: boolean;
         storageKey?: string;
     };
@@ -143,6 +155,7 @@ export type PublicConfig = {
   collections: {
     _tenant_?: string;
     slug: string;
+    description?: string;
     type?: string;
     actions?: string[];
     fields?: {
@@ -170,6 +183,7 @@ export type PublicConfig = {
   fileCollections: {
     _tenant_?: string;
     slug: string;
+    description?: string;
     fields?: {
       name: string;
       type: string;

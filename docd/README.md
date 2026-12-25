@@ -25,7 +25,9 @@ content/
     ├── 03.query-language/
     ├── 04.manage-data/
     ├── 05.cli/
-    └── 06.packages/
+    ├── 06.packages/
+    ├── 08.mdb/                    # @anteros/mdb — the MongoDB CLI
+    └── 09.changelog/
 ```
 
 Rules of thumb:

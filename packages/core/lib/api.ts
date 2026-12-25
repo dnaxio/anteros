@@ -1,6 +1,9 @@
 import { createAgents } from "./agents";
 import { endpoints } from "./endpoints";
 import { handleDelete } from "./files";
+import { AppError } from "./error";
+import { jwt } from "../utils/func";
+import { revokeToken, revokeAllForSubject, isTokenRevoked } from "./tokenRevocation";
 import type { useRest } from "../database/rest";
 import type { Agent } from "./agent";
 import type { FindCallOptions, FindOptions, findOneOptions } from "../types/mongo";
@@ -195,6 +198,17 @@ type Api = {
     };
     /** One agent of the tenant, bound to the same `rest` — `undefined` if unknown. */
     agent(id: string): Agent | undefined;
+    /**
+     * Token revocation (#66) — tenant-scoped:
+     * - `revoke(token)` revokes one token by value (it must belong to this tenant);
+     * - `revokeAll(subject)` revokes every token of a subject (`sub` claim) issued so far;
+     * - `isRevoked(token)` tells whether that token is revoked.
+     */
+    tokens: {
+        revoke(token: string): Promise<{ revoked: boolean; jti?: string }>;
+        revokeAll(subject: string): Promise<{ subject: string; revoked: true }>;
+        isRevoked(token: string): Promise<boolean>;
+    };
 };
 
 /**
@@ -239,6 +253,23 @@ function createApi(rest: Rest): Api {
             },
         },
         agent: (id: string) => registry.get(id),
+        tokens: {
+            async revoke(token: string) {
+                const { value, error } = await jwt.verify(token);
+                if (error || !value) throw new AppError("Invalid token", { status: 401, code: "INVALID_TOKEN" });
+                const claim = value["tenant"] ?? value["_tenant_"] ?? value["tenant_id"];
+                if (String(claim ?? "") !== tenant) {
+                    throw new AppError("Token does not belong to this tenant", { status: 401, code: "TENANT_MISMATCH" });
+                }
+                return revokeToken(tenant, value);
+            },
+            revokeAll: (subject: string) => revokeAllForSubject(tenant, subject),
+            async isRevoked(token: string) {
+                const { value, error } = await jwt.verify(token);
+                if (error || !value) return false;
+                return isTokenRevoked(tenant, value);
+            },
+        },
     } as Api;
 }
 

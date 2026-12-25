@@ -1,0 +1,745 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mdb.anteros.tool/config.json",
+  "title": "mdb configuration",
+  "description": "Configuration of the mdb CLI — MongoDB / Percona Server for MongoDB on Debian and Ubuntu.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Path or URL of this JSON Schema."
+    },
+    "install": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "edition": {
+          "type": "string",
+          "enum": [
+            "mongodb",
+            "percona"
+          ],
+          "default": "mongodb",
+          "description": "MongoDB build: `mongodb` (MongoDB Community Edition) or `percona` (Percona Server for MongoDB)."
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[vV]?\\d+(\\.\\d+){0,2}(-[0-9a-z.+~]+)?$",
+          "default": "8.0",
+          "description": "MongoDB series mdb installs: `8.0` or `8.3` (both editions — `8` is an alias of 8.0). mdb controls the supported versions."
+        },
+        "pin": {
+          "type": "boolean",
+          "default": false,
+          "description": "Hold the MongoDB packages after install (apt-mark hold)."
+        },
+        "shell": {
+          "type": "boolean",
+          "default": true,
+          "description": "Install mongosh."
+        },
+        "tools": {
+          "type": "boolean",
+          "default": true,
+          "description": "Install the database tools (mongodump, mongorestore, …)."
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "mongod",
+          "description": "systemd unit name of mongod."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the unit at boot (systemctl enable)."
+        },
+        "restart": {
+          "type": "string",
+          "enum": [
+            "no",
+            "on-failure",
+            "always"
+          ],
+          "default": "on-failure",
+          "description": "systemd Restart= policy: no | on-failure | always."
+        }
+      }
+    },
+    "mongod": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 27017,
+          "description": "MongoDB port."
+        },
+        "bind_ip": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "Address(es) mongod listens on — comma-separated."
+        },
+        "dbpath": {
+          "type": "string",
+          "default": "/var/lib/mongodb",
+          "description": "Data directory."
+        },
+        "logpath": {
+          "type": "string",
+          "default": "/var/log/mongodb/mongod.log",
+          "description": "Log file path."
+        },
+        "logappend": {
+          "type": "boolean",
+          "default": true,
+          "description": "Append to the log file instead of rotating on start."
+        },
+        "logRotate": {
+          "type": "string",
+          "enum": [
+            "rename",
+            "reopen"
+          ],
+          "default": "rename",
+          "description": "Log rotation: `rename` (MongoDB renames the file to a timestamped one) or `reopen` (for an external logrotate — needs logappend = true)."
+        },
+        "journal": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the journal (storage.journal.enabled)."
+        },
+        "wiredTigerCacheSizeGB": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "WiredTiger cache in GB — 0 = MongoDB default (half the RAM − 1 GB)."
+        },
+        "maxIncomingConnections": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 65536,
+          "description": "net.maxIncomingConnections."
+        },
+        "authorization": {
+          "type": "string",
+          "enum": [
+            "disabled",
+            "enabled"
+          ],
+          "default": "disabled",
+          "description": "Access control: disabled | enabled (forced enabled for a replica set)."
+        },
+        "setParameter": {
+          "type": "object",
+          "description": "Free table — one key per MongoDB server parameter, written to setParameter of mongod.conf (e.g. \"storage.oplogSizeMB\": 10240).",
+          "additionalProperties": {
+            "type": [
+              "boolean",
+              "number",
+              "string",
+              "object"
+            ]
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Create the admin user on install and enable authorization."
+        },
+        "db": {
+          "type": "string",
+          "default": "admin",
+          "description": "Authentication database of the admin user — must be `admin` for a replica set."
+        },
+        "username": {
+          "type": "string",
+          "default": "mdb_admin",
+          "description": "Admin user name."
+        },
+        "password": {
+          "type": "string",
+          "default": "",
+          "description": "Admin password — empty reads MDB_ADMIN_PASSWORD (or `mdb secret set auth.password`)."
+        }
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "disabled",
+            "allowTLS",
+            "preferTLS",
+            "requireTLS"
+          ],
+          "default": "disabled",
+          "description": "TLS mode: disabled | allowTLS | preferTLS | requireTLS."
+        },
+        "certificateKeyFile": {
+          "type": "string",
+          "default": "",
+          "description": "PEM file with the server certificate and private key."
+        },
+        "caFile": {
+          "type": "string",
+          "default": "",
+          "description": "CA file used to verify client certificates."
+        },
+        "fipsMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "FIPS 140-2 mode (Percona): net.tls.FIPSMode — needs TLS enabled and the OpenSSL FIPS module."
+        },
+        "generate": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "auto"
+          ],
+          "default": "manual",
+          "description": "`manual` (default): you provide the certificate files — `auto`: `mdb install` generates the CA and the server certificate (mdb tls generate)."
+        },
+        "dir": {
+          "type": "string",
+          "pattern": "^/(?!.*\\.\\.)[A-Za-z0-9._/-]+$",
+          "default": "/etc/ssl/mongodb",
+          "description": "Directory of the generated certificates (tls.generate = auto) — default /etc/ssl/mongodb."
+        },
+        "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "default": 3650,
+          "description": "Validity of the generated certificates in days (default 3650)."
+        }
+      }
+    },
+    "firewall": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Open the mongod port in ufw for the allowed CIDRs."
+        },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\d{1,3}(\\.\\d{1,3}){3}|[0-9a-fA-F:]+)(/\\d{1,3})?$"
+          },
+          "default": [],
+          "description": "CIDR allow-list for ufw, e.g. [\"10.0.0.0/8\"]."
+        }
+      }
+    },
+    "encryption": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Data-at-rest encryption (Percona Server for MongoDB only)."
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "keyfile",
+            "kmip",
+            "vault"
+          ],
+          "default": "keyfile",
+          "description": "Key manager: keyfile | kmip | vault."
+        },
+        "keyFile": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "/etc/mongod-keyfile",
+          "description": "Local keyfile path (encryption.type = keyfile)."
+        },
+        "kmipServerName": {
+          "type": "string",
+          "default": "",
+          "description": "KMIP server host."
+        },
+        "kmipPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 5696,
+          "description": "KMIP server port."
+        },
+        "kmipServerCAFile": {
+          "type": "string",
+          "default": "",
+          "description": "CA certificate of the KMIP server."
+        },
+        "kmipClientCertificateFile": {
+          "type": "string",
+          "default": "",
+          "description": "KMIP client certificate (PEM with key)."
+        },
+        "vaultServerName": {
+          "type": "string",
+          "default": "",
+          "description": "HashiCorp Vault host."
+        },
+        "vaultPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8200,
+          "description": "Vault port."
+        },
+        "vaultTokenFile": {
+          "type": "string",
+          "default": "",
+          "description": "File holding the Vault token."
+        },
+        "vaultSecret": {
+          "type": "string",
+          "default": "",
+          "description": "Vault secret path (KV v2), e.g. secret/data/mongodb."
+        }
+      }
+    },
+    "replicaSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^(|[A-Za-z0-9][A-Za-z0-9_-]{0,63})$",
+          "default": "",
+          "description": "Replica set name — empty = standalone."
+        },
+        "keyFile": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "Shared keyfile path (openssl rand -base64 756)."
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\[[0-9a-fA-F:]+\\]|[A-Za-z0-9][A-Za-z0-9._-]*):([1-9][0-9]{0,4})$"
+          },
+          "default": [],
+          "description": "Replica set members as host:port — empty = this host alone."
+        }
+      }
+    },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run archive backups on a systemd timer."
+        },
+        "schedule": {
+          "type": "string",
+          "pattern": "^(daily|weekly:(sun|mon|tue|wed|thu|fri|sat)(day|sday|sday|nesday|rsday|day|urday)?|monthly:(first|last)|(sun|mon|tue|wed|thu|fri|sat)(day|sday|sday|nesday|rsday|day|urday)?)$",
+          "default": "weekly:sun",
+          "description": "When: daily | weekly:<day> | monthly:first | monthly:last."
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^([01]?\\d|2[0-3]):[0-5]\\d$",
+          "default": "03:00",
+          "description": "Time of day for the schedule (HH:MM)."
+        },
+        "directory": {
+          "type": "string",
+          "pattern": "^/(?!.*\\.\\.)[A-Za-z0-9._/-]+$",
+          "default": "/var/backups/mdb",
+          "description": "Directory holding the archives."
+        },
+        "keep": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000,
+          "default": 5,
+          "description": "How many archives are kept (newest first)."
+        },
+        "compress": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compress the archive (mongodump --gzip)."
+        },
+        "hot": {
+          "type": "boolean",
+          "default": false,
+          "description": "Percona hot backup (createBackup) instead of mongodump — Percona only."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$|^[0-9a-fA-F:]+$",
+          "default": "",
+          "description": "Target server for backup/restore — empty = this host."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0,
+          "description": "Target port — 0 = mongod.port."
+        },
+        "username": {
+          "type": "string",
+          "default": "",
+          "description": "Dedicated backup user (roles backup + restore) — empty = auth.username."
+        },
+        "password": {
+          "type": "string",
+          "default": "",
+          "description": "Backup user password — empty reads MDB_BACKUP_PASSWORD (or the OS secret store)."
+        },
+        "authDb": {
+          "type": "string",
+          "default": "",
+          "description": "Authentication database of the backup user — empty = auth.db."
+        },
+        "destination": {
+          "type": "array",
+          "description": "Destinations the backup archive is sent to after a successful dump — SFTP or S3; every entry receives the archive (an empty array = local only).",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "sftp",
+                  "s3"
+                ],
+                "default": "sftp",
+                "description": "Destination kind: `sftp` | `s3` (S3-compatible object storage included)."
+              },
+              "host": {
+                "type": "string",
+                "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$|^[0-9a-fA-F:]+$",
+                "default": "",
+                "description": "SFTP server host name or IP address."
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "default": 22,
+                "description": "SFTP port (default 22)."
+              },
+              "user": {
+                "type": "string",
+                "pattern": "^(|[A-Za-z0-9._-]+)$",
+                "default": "",
+                "description": "SFTP user name."
+              },
+              "identityFile": {
+                "type": "string",
+                "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+                "default": "",
+                "description": "SFTP: ssh private key (`-i`). Empty = ssh-agent / default key / password."
+              },
+              "password": {
+                "type": "string",
+                "default": "",
+                "description": "SFTP password (sshpass -e). Empty → `MDB_DESTINATION_PASSWORD` (env or `/etc/mdb/backup.env`)."
+              },
+              "directory": {
+                "type": "string",
+                "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+                "default": "",
+                "description": "SFTP: absolute directory on the server where the archives are written."
+              },
+              "bucket": {
+                "type": "string",
+                "pattern": "^(|[a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$",
+                "default": "",
+                "description": "S3: bucket name."
+              },
+              "region": {
+                "type": "string",
+                "pattern": "^$|^[a-z0-9][a-z0-9-]{0,31}$",
+                "default": "us-east-1",
+                "description": "S3: region of the signing (SigV4) — default `us-east-1`."
+              },
+              "endpoint": {
+                "type": "string",
+                "pattern": "^(|https?://[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?)$",
+                "default": "",
+                "description": "S3: custom endpoint URL for an S3-compatible service (MinIO, Ceph, R2, Wasabi…). Empty = AWS."
+              },
+              "accessKeyId": {
+                "type": "string",
+                "default": "",
+                "description": "S3: access key id."
+              },
+              "secretAccessKey": {
+                "type": "string",
+                "default": "",
+                "description": "S3: secret access key. Empty → `MDB_S3_SECRET_ACCESS_KEY` (env or `/etc/mdb/backup.env`)."
+              },
+              "prefix": {
+                "type": "string",
+                "pattern": "^(|[A-Za-z0-9][A-Za-z0-9._/-]*)$",
+                "default": "mdb/",
+                "description": "S3: key prefix of the archives (default `mdb/`)."
+              },
+              "forcePathStyle": {
+                "type": "boolean",
+                "default": false,
+                "description": "S3: path-style addressing (`endpoint/bucket/key`) — MinIO, Ceph; custom endpoints already use it."
+              }
+            }
+          }
+        }
+      }
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "DuckDB journal path — empty = $XDG_STATE_HOME/mdb/mdb.duckdb."
+        }
+      }
+    },
+    "psmdb": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "storageEngine": {
+          "type": "string",
+          "enum": [
+            "wiredTiger",
+            "inMemory"
+          ],
+          "default": "wiredTiger",
+          "description": "Storage engine: wiredTiger | inMemory (Percona Memory Engine)."
+        },
+        "initialSyncMethod": {
+          "type": "string",
+          "enum": [
+            "logical",
+            "fileCopyBased"
+          ],
+          "default": "logical",
+          "description": "Initial sync of a new replica set member: logical (default) | fileCopyBased (FCBIS, Percona)."
+        },
+        "inMemorySizeGB": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "Size of the in-memory engine (GB) — 0 = default."
+        },
+        "redactClientLogData": {
+          "type": "boolean",
+          "default": false,
+          "description": "Redact sensitive values in the log."
+        },
+        "auditDestination": {
+          "type": "string",
+          "enum": [
+            "console",
+            "file",
+            "syslog",
+            ""
+          ],
+          "default": "",
+          "description": "Audit log destination: \"\" (off) | console | file | syslog."
+        },
+        "auditFormat": {
+          "type": "string",
+          "enum": [
+            "JSON",
+            "BSON"
+          ],
+          "default": "JSON",
+          "description": "Audit log format: JSON | BSON."
+        },
+        "auditPath": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "Audit log file path (auditDestination = file)."
+        },
+        "auditFilter": {
+          "type": "string",
+          "default": "",
+          "description": "Audit filter as a JSON string, e.g. '{\"users.user\":\"tim\"}'."
+        },
+        "profilingMode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "slowOp",
+            "all"
+          ],
+          "default": "off",
+          "description": "Profiler mode: off | slowOp | all."
+        },
+        "slowOpThresholdMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 100,
+          "description": "Slow query threshold (ms)."
+        },
+        "profilingRateLimit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 0,
+          "description": "Sample fast queries — 0 = off, 1..1000."
+        },
+        "ldapServers": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?(,[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?)*$",
+          "default": "",
+          "description": "LDAP servers (host[:port], comma-separated) — enables PLAIN LDAP auth."
+        },
+        "ldapTransportSecurity": {
+          "type": "string",
+          "enum": [
+            "none",
+            "tls"
+          ],
+          "default": "none",
+          "description": "LDAP transport: none | tls."
+        },
+        "ldapQueryUser": {
+          "type": "string",
+          "default": "",
+          "description": "LDAP query user DN."
+        },
+        "ldapQueryPassword": {
+          "type": "string",
+          "default": "",
+          "description": "LDAP query user password."
+        },
+        "ldapUserToDNMapping": {
+          "type": "string",
+          "default": "",
+          "description": "JSON array of {match, substitution} mappings."
+        },
+        "ldapAuthzQueryTemplate": {
+          "type": "string",
+          "default": "",
+          "description": "LDAP authorization query template."
+        },
+        "kerberosKeytab": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "Kerberos keytab path (KRB5_KTNAME) — enables GSSAPI."
+        },
+        "awsIam": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable MONGODB-AWS authentication."
+        },
+        "awsStsHost": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$|^[0-9a-fA-F:]+$",
+          "default": "",
+          "description": "Custom AWS STS endpoint."
+        }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:([A-Za-z0-9._-]+)@)?(\\[[0-9a-fA-F:]+\\]|[A-Za-z0-9][A-Za-z0-9._-]*)(?::(\\d{1,5}))?$"
+          },
+          "default": [],
+          "description": "Servers to deploy to: [user@]host[:port]."
+        },
+        "user": {
+          "type": "string",
+          "pattern": "^(|[A-Za-z0-9._-]+)$",
+          "default": "",
+          "description": "Default ssh user when a host has none."
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 22,
+          "description": "Default ssh port."
+        },
+        "identityFile": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "ssh private key (-i)."
+        },
+        "keyFile": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "Local keyfile pushed to the hosts (replica set)."
+        },
+        "remoteConfig": {
+          "type": "string",
+          "pattern": "^/(?!.*\\.\\.)[A-Za-z0-9._/-]+$",
+          "default": "/etc/mdb/config.json",
+          "description": "Where the config lands on each server."
+        },
+        "remoteCommand": {
+          "type": "string",
+          "default": "mdb install",
+          "description": "Command run on each server (prefixed with sudo)."
+        },
+        "parallel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run the hosts concurrently."
+        },
+        "bootstrap": {
+          "type": "boolean",
+          "default": true,
+          "description": "Install bun + the mdb package on a host where `mdb` is missing, before touching it (default true)."
+        },
+        "package": {
+          "type": "string",
+          "pattern": "^((@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._^~-]*)?|[A-Za-z0-9._/-]+\\.tgz)$",
+          "default": "@anteros/mdb",
+          "description": "The package installed on a host during the bootstrap — `@anteros/mdb`, pinned (`@anteros/mdb@0.0.1`), or a local `.tgz` tarball scp'd to the host (when the package is not on npm yet)."
+        }
+      }
+    }
+  }
+}

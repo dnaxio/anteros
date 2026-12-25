@@ -13,6 +13,8 @@ import { syncTenants } from '../database/tenant'
 import { syncCollections } from '../database/collection'
 import { syncFileCollections } from '../database/file'
 import { syncVars } from '../database/vars'
+import { syncMigrations, runBootMigrations } from '../lib/migrations'
+import { parseMigrateRequest, runMigrateCli } from '../lib/migrateCli'
 import { startReplication, stopReplication } from '../database/replication'
 import { stopAuditQuack } from '../lib/auditQuack'
 import { loadLifecycles, runBeforeBoot, runAfterBoot, runOnDestroy } from '../lib/lifecycle'
@@ -35,6 +37,8 @@ import { registerMetrics, getMetrics, trackRequest } from './metrics';
 import { startMaster, aggregateMetrics } from './cluster';
 import tcpPortUsed from 'tcp-port-used';
 import { logger } from '../utils/logger';
+import { metricsToken, tokenMatches } from './metricsAuth';
+import { flushTelemetry } from '../lib/telemetry';
 
 type BootAppOptions = ServerConfig & {
 
@@ -159,6 +163,15 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
         await syncFileCollections(); // sync file collections
         await syncVars(); // load define.Vars + seed default variables (`_vars_` replication filters on them)
 
+        // Migrations CLI — `bun index.ts --migrate` (or --migrate-status / --migrate-rollback):
+        // apply them against the configured tenants, then exit **before** the API starts.
+        const migrateRequest = parseMigrateRequest();
+        if (migrateRequest) {
+            await syncMigrations();
+            const code = await runMigrateCli(migrateRequest);
+            process.exit(code);
+        }
+
         // Loaders only needed when an API is served — skipped when the API is off
         if (caps.api) {
             await loadServices(); // load services
@@ -171,8 +184,11 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
             await loadRoutes(); // load routes
         }
 
+        await syncMigrations(); // load {tenant.dir}/migrations/**/*.migration.ts
+        await runBootMigrations(); // server.migrations.auto → apply pending; else warn — fail-fast
+
         await loadLifecycles(); // load {tenant.dir}/lifecycle.ts
-        await runBeforeBoot(); // blocking lifecycle hooks (migrations, seeding…) — fail-fast
+        await runBeforeBoot(); // blocking lifecycle hooks (seeding, cleanup…) — fail-fast
         if (caps.replication) {
             await startReplication(); // connect replication destinations and schedule
         } else {
@@ -213,6 +229,7 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
                 for (const tenant of cfg.tenants ?? []) {
                     try { tenant.database?.client?.close(); } catch {}
                 }
+                try { await flushTelemetry(); } catch {}
                 try { await logger.flush(); } catch {}
                 process.exit(0);
             };
@@ -281,13 +298,36 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
                 env: { ...(process.env as Record<string, string>) },
             });
 
-            // Supervision port: aggregated /health (master does NOT serve the main port)
+            // Supervision port: aggregated /health (master does NOT serve the main port).
+            // Loopback by default (#54); a token, when configured, is required.
             const metricsPort = cfg.server.metricsPort ?? PORT + 1;
+            const metricsHost = cfg.server.metrics?.host ?? '127.0.0.1';
+            const supervisionToken = metricsToken();
             const metricsServer = Bun.serve({
                 port: metricsPort,
+                hostname: metricsHost,
                 idleTimeout: HTTP_IDLE_TIMEOUT,
                 fetch: (req) => {
-                    if (new URL(req.url).pathname === '/health') {
+                    const path = new URL(req.url).pathname;
+
+                    // Liveness — what a supervisor needs, and nothing else
+                    if (path === '/health') return Response.json({ ok: true });
+
+                    // Detailed, aggregated metrics (#54) — token-protected when configured
+                    if (path === '/metrics') {
+                        if (supervisionToken) {
+                            const provided = (
+                                req.headers.get('x-metrics-token')
+                                ?? req.headers.get('authorization')?.replace(/^Bearer\s+/i, '')
+                                ?? ''
+                            ).trim();
+                            if (!tokenMatches(provided, supervisionToken)) {
+                                return Response.json(
+                                    { message: 'Unauthorized', code: 'METRICS_UNAUTHORIZED' },
+                                    { status: 401 },
+                                );
+                            }
+                        }
                         return Response.json({
                             status: 'ok',
                             master: { pid: process.pid },
@@ -298,7 +338,7 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
                 },
             });
 
-            console.log(`[cluster] Aggregated /health → http://localhost:${metricsPort}/health`.gray);
+            console.log(`[cluster] Aggregated /metrics → http://${metricsHost}:${metricsPort}/metrics`.gray);
 
             // Master owns the boot: run the tenant lifecycles once here (workers skip).
             await runAfterBoot(metricsServer, io);
@@ -317,6 +357,7 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
                 for (const tenant of cfg.tenants ?? []) {
                     try { tenant.database?.client?.close(); } catch {}
                 }
+                try { await flushTelemetry(); } catch {}
                 try { await logger.flush(); } catch {}
                 process.exit(0);
             };
@@ -431,6 +472,7 @@ async function bootApp(options: BootAppOptions = {} as BootAppOptions) {
             for (const tenant of cfg.tenants ?? []) {
                 try { tenant.database?.client?.close(); } catch {}
             }
+            try { await flushTelemetry(); } catch {}
             try { await logger.flush(); } catch {}
             process.exit(0);
         };

@@ -183,7 +183,7 @@ describe("audit redaction — defaults", () => {
 
     it("redacts the request headers and query string", async () => {
         const since = new Date();
-        const token = await jwt.sign({ sub: "redact" });
+        const token = await jwt.sign({ sub: "redact", tenant: TENANT });
         const res = await fetch(`${url}/api/${TENANT}/collections/${SLUG}/find?token=query-secret&page=2`, {
             method: "POST",
             headers: {

@@ -16,10 +16,12 @@ const DEFAULT_REDACT_KEYS = [
     'refresh_token',
     'id_token',
     'authorization',
+    'proxy_authorization',
     'apikey',
     'api_key',
     'key',
     'secret',
+    'client_secret',
     'cookie',
     'session_id',
     'otp',
@@ -28,13 +30,21 @@ const DEFAULT_REDACT_KEYS = [
 
 const REDACTED = '[redacted]'
 
-/** Depth guard — a pathological payload must never cost more than a bounded walk */
-const MAX_DEPTH = 8
+/** Depth guard — a pathological payload must never cost more than a bounded walk (32 levels covers real payloads) */
+const MAX_DEPTH = 32
+
+/** `accessToken` / `access-token` / `Access.Token` → `access_token` */
+function normalizeKey(name: string): string {
+    return name
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toLowerCase()
+        .replace(/[-.]/g, '_')
+}
 
 // Cache initialised for the default state (`redact` unset) — a sentinel like
 // `undefined` would be indistinguishable from the real, unset configuration.
 let cachedConfig: unknown = undefined
-let cachedKeys: Set<string> | null = new Set(DEFAULT_REDACT_KEYS.map((key) => key.toLowerCase()))
+let cachedKeys: Set<string> | null = new Set(DEFAULT_REDACT_KEYS.map(normalizeKey))
 
 /** Lower-cased redaction keys, or `null` when redaction is disabled */
 function redactKeys(): Set<string> | null {
@@ -43,19 +53,20 @@ function redactKeys(): Set<string> | null {
         cachedConfig = configured
         cachedKeys = configured === false
             ? null
-            : new Set((configured ?? DEFAULT_REDACT_KEYS).map((key) => key.toLowerCase()))
+            : new Set((configured ?? DEFAULT_REDACT_KEYS).map(normalizeKey))
     }
     return cachedKeys
 }
 
 /**
  * Is this key sensitive? Exact match, case-insensitive, `-`/`.` normalised to `_`
- * (`api-key` → `api_key`), plus the usual header prefix (`x-api-key` → `api_key`).
+ * (`api-key` → `api_key`) and camelCase split (`accessToken` → `access_token`),
+ * plus the usual header prefix (`x-api-key` → `api_key`).
  *
  * Deliberately **not** a substring match: `key` must not match `monkey`.
  */
 function isSensitiveKey(name: string, keys: Set<string>): boolean {
-    const normalized = name.toLowerCase().replace(/[-.]/g, '_')
+    const normalized = normalizeKey(name)
     if (keys.has(normalized)) return true
     if (normalized.startsWith('x_')) return keys.has(normalized.slice(2))
     return false

@@ -34,6 +34,10 @@ const BULK_CHUNK = 1000;
 const LOCK_TTL = 5 * 60_000;
 /** How often a watcher persists its resume token (bounded write rate on `_replication_`). */
 const STATE_FLUSH_MS = 5_000;
+/** Events drained from a change stream into one `bulkWrite` (at most). */
+const STREAM_BATCH_MAX = 500;
+/** First delay before a failed backfill is retried (doubles up to `WATCH_MAX_BACKOFF_MS`). */
+const BACKFILL_RETRY_MS = 1_000;
 /** Reopen delay of a failed change stream, doubling up to `WATCH_MAX_BACKOFF_MS`. */
 const WATCH_BACKOFF_MS = 1_000;
 const WATCH_MAX_BACKOFF_MS = 30_000;
@@ -135,6 +139,55 @@ const runtimes = new Map<string, Runtime>();
 /** Ensured indexes / collections — avoids re-creating them on every run. */
 const ensured = new Set<string>();
 let started = false;
+
+/**
+ * Last state seen per `(tenant, destination, collection)` — a cheap in-memory
+ * mirror of `_replication_`, so `/metrics` can report the stream lag without a
+ * database round-trip on each scrape.
+ */
+type StateSummary = {
+    tenant: string;
+    destination: string;
+    collection: string;
+    status: ReplicationState["status"];
+    backfillDone: boolean;
+    lastEventAt: Date | null;
+};
+const stateSummaries = new Map<string, StateSummary>();
+
+function rememberState(
+    stateId: string,
+    tenant: string,
+    destination: string,
+    collection: string,
+    status: ReplicationState["status"],
+    backfillDone: boolean,
+    lastEventAt: Date | null,
+): void {
+    stateSummaries.set(stateId, { tenant, destination, collection, status, backfillDone, lastEventAt });
+}
+
+/** Replication lag per collection — `Date.now() - lastEventAt`, for `/metrics`. */
+function replicationMetrics(): Array<{
+    tenant: string;
+    destination: string;
+    collection: string;
+    status: ReplicationState["status"];
+    backfillDone: boolean;
+    lastEventAt: string | null;
+    lagMs: number | null;
+}> {
+    const now = Date.now();
+    return [...stateSummaries.values()].map((s) => ({
+        tenant: s.tenant,
+        destination: s.destination,
+        collection: s.collection,
+        status: s.status,
+        backfillDone: s.backfillDone,
+        lastEventAt: s.lastEventAt ? s.lastEventAt.toISOString() : null,
+        lagMs: s.lastEventAt ? Math.max(0, now - s.lastEventAt.getTime()) : null,
+    }));
+}
 
 /* ------------------------------------------------------------------ */
 /* Config                                                              */
@@ -257,7 +310,6 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 3, baseMs = 250): P
 async function ensureIndex(db: Db, slug: string, key: string, scope: string): Promise<void> {
     const cacheKey = `${scope}:${db.databaseName}:${slug}:${key}`;
     if (ensured.has(cacheKey)) return;
-    ensured.add(cacheKey);
     try {
         const exists = await db.listCollections({ name: slug }).toArray();
         if (!exists.length) {
@@ -266,6 +318,9 @@ async function ensureIndex(db: Db, slug: string, key: string, scope: string): Pr
         const col = db.collection(slug);
         try { await col.createIndex({ [key]: 1, _id: 1 }); } catch { /* ignore */ }
         try { await col.createIndex({ createdAt: -1, updatedAt: -1 }); } catch { /* ignore */ }
+        // Only cache a success: a destination that was unreachable is retried on the
+        // next pass instead of being skipped for the life of the process.
+        ensured.add(cacheKey);
     } catch (err: any) {
         logger.file("warn", "replication: failed to ensure collection/index", { collection: slug, scope, error: err?.message });
     }
@@ -286,6 +341,7 @@ async function saveState(
     stats: ReplicationStats,
     status: ReplicationState["status"],
     error: string | null,
+    backfillDone: boolean,
 ): Promise<void> {
     const now = new Date();
     await meta.updateOne(
@@ -301,6 +357,7 @@ async function saveState(
                 lastRunAt: now,
                 status,
                 error,
+                backfillDone,
                 stats: { ...stats },
                 // Which process owns this run — `reusePort`/forked deployments can
                 // see at a glance which worker is replicating (the lock holds the
@@ -313,6 +370,8 @@ async function saveState(
         },
         { upsert: true },
     );
+    const previous = stateSummaries.get(stateId);
+    rememberState(stateId, tenant.id, runtime.destination.id, collection.slug, status, backfillDone, previous?.lastEventAt ?? null);
 }
 
 async function markError(meta: any, stateId: string, error: string): Promise<void> {
@@ -322,6 +381,8 @@ async function markError(meta: any, stateId: string, error: string): Promise<voi
         { $set: { status: "error", error, updatedAt: now }, $setOnInsert: { createdAt: now } },
         { upsert: true },
     ).catch(() => {});
+    const previous = stateSummaries.get(stateId);
+    if (previous) previous.status = "error";
 }
 
 /* ------------------------------------------------------------------ */
@@ -367,20 +428,24 @@ async function replicateCollection(
     const startedAt = Date.now();
     const stateId = stateIdFor(tenant.id, runtime.destination.id, collection.slug);
 
-    // A run only seeds a destination that has never been backfilled (a fresh
-    // tenant, or after `replication.reset()`). Once a state document exists a
-    // change stream owns the collection and is already up to date — backfilling on
-    // top of it would let a stale read overwrite a newer event. The
+    // A run only seeds a destination that has never finished its backfill (a fresh
+    // tenant, after `replication.reset()`, or a backfill that failed part-way and
+    // left `backfillDone: false`). Once the backfill is done a change stream owns
+    // the collection and is already up to date — backfilling on top of it would let
+    // a stale read overwrite a newer event. The
     // `replication:<destination>:<collection>` lock in `replicateTenant` is what
     // keeps the two writers apart.
-    if (await meta.findOne({ _id: stateId })) {
+    const state = await meta.findOne({ _id: stateId });
+    // `backfillDone` is absent on states written before the flag existed — those
+    // were complete backfills, so only an explicit `false` re-runs it.
+    if (state && state.backfillDone !== false) {
         return { inserted: 0, updated: 0, deleted: 0, failed: 0, batches: 0, durationMs: Date.now() - startedAt };
     }
 
     const { stats, cursor } = await backfillCollection(tenant, runtime, collection, config, key, meta);
 
     stats.durationMs = Date.now() - startedAt;
-    await saveState(meta, stateId, tenant, runtime, collection, key, cursor, stats, "success", null);
+    await saveState(meta, stateId, tenant, runtime, collection, key, cursor, stats, "success", null, true);
     return stats;
 }
 
@@ -463,11 +528,21 @@ async function backfillCollection(
         stats.failed += failed;
         stats.batches += 1;
 
+        // A document the destination refused must not be stepped over: advancing the
+        // cursor would leave it missing for good. Throw so the backfill is retried
+        // from the last saved position (an idempotent upsert re-applies the batch).
+        if (failed > 0) {
+            throw new Error(`replication: ${failed} document(s) refused by the destination (${collection.slug})`);
+        }
+
         const last: any = docs[docs.length - 1];
         if (!last) break;
         cursor = { value: last[key] ?? null, id: last._id ?? null };
 
-        await saveState(meta, stateId, tenant, runtime, collection, key, cursor, stats, "running", null);
+        // `backfillDone: false` until the whole pass returns: a crash or a failed
+        // batch leaves the flag down, so the next pass picks the backfill up from
+        // `cursor` instead of treating the collection as done.
+        await saveState(meta, stateId, tenant, runtime, collection, key, cursor, stats, "running", null, false);
         if (docs.length < batchSize) break;
     }
 
@@ -538,7 +613,7 @@ function watchPipeline(collection: Collection): Record<string, any>[] {
     return [{ $match: match }];
 }
 
-/** Persist the watcher's position — the resume token, and nothing else. */
+/** Persist the watcher's position — the resume token, and the stream lag. */
 async function saveWatchState(
     meta: any,
     stateId: string,
@@ -549,6 +624,7 @@ async function saveWatchState(
     resumeToken: any,
     stats: ReplicationStats,
     status: ReplicationState["status"],
+    lastEventAt: Date | null = null,
 ): Promise<void> {
     const now = new Date();
     const set: Record<string, any> = {
@@ -565,6 +641,10 @@ async function saveWatchState(
         updatedAt: now,
     };
     if (resumeToken) set.resumeToken = resumeToken;
+    if (lastEventAt) {
+        set.lastEventAt = lastEventAt;
+        set.lagMs = Math.max(0, now.getTime() - lastEventAt.getTime());
+    }
 
     await meta.updateOne(
         { _id: stateId },
@@ -573,43 +653,82 @@ async function saveWatchState(
         { $set: set, $setOnInsert: { createdAt: now, cursor: { value: null, id: null } } },
         { upsert: true },
     );
+    rememberState(
+        stateId,
+        tenant.id,
+        runtime.destination.id,
+        collection.slug,
+        status,
+        stateSummaries.get(stateId)?.backfillDone ?? false,
+        lastEventAt ?? stateSummaries.get(stateId)?.lastEventAt ?? null,
+    );
 }
 
-/** Mirror one change-stream event on the destination. */
-async function applyChangeEvent(
+/**
+ * Cluster time of a change-stream event → Date (used for the lag metrics).
+ *
+ * `clusterTime` is a BSON `Timestamp`. Since bson 8 a `Timestamp` no longer
+ * extends `Long`: it carries `t` (seconds) and `i` (increment) directly, and the
+ * inherited `getHighBits()` is gone. Only `t` matters here.
+ */
+function clusterTimeToDate(value: any): Date | null {
+    if (!value) return null;
+    if (value instanceof Date) return value;
+    if (typeof value?.t === "number") return new Date(value.t * 1000);
+    return null;
+}
+
+/**
+ * Mirror a batch of change-stream events on the destination — one `bulkWrite`
+ * instead of one round-trip per event. `ordered: true` keeps the events of a
+ * single document in the order the oplog produced them.
+ */
+async function applyChangeBatch(
     target: any,
     collection: Collection,
-    event: any,
-): Promise<{ written: boolean; deleted: boolean }> {
-    switch (event?.operationType) {
-        case "insert":
-        case "update":
-        case "replace": {
-            const doc = event.fullDocument;
-            // `updateLookup` could not resolve the document (it was deleted in the
-            // meantime): the `delete` event that follows removes it from the target
-            if (!doc) return { written: false, deleted: false };
-            await withRetry(() => target.replaceOne({ _id: doc._id }, doc, { upsert: true }));
-            return { written: true, deleted: false };
+    events: any[],
+): Promise<{ inserted: number; updated: number; deleted: number }> {
+    const out = { inserted: 0, updated: 0, deleted: 0 };
+    const ops: any[] = [];
+
+    for (const event of events) {
+        switch (event?.operationType) {
+            case "insert":
+            case "update":
+            case "replace": {
+                const doc = event.fullDocument;
+                // `updateLookup` could not resolve the document (it was deleted in the
+                // meantime): the `delete` event that follows removes it from the target
+                if (!doc) break;
+                ops.push({ replaceOne: { filter: { _id: doc._id }, replacement: doc, upsert: true } });
+                if (event.operationType === "insert") out.inserted += 1;
+                else out.updated += 1;
+                break;
+            }
+            case "delete": {
+                const id = event.documentKey?._id;
+                if (id === undefined) break;
+                // `_id` comes back typed from the oplog: an `ObjectId` is deleted as an
+                // `ObjectId`, with no string round-trip
+                ops.push({ deleteOne: { filter: { _id: toId(id) } } });
+                out.deleted += 1;
+                break;
+            }
+            default:
+                // `drop` / `rename` / `dropDatabase` / `invalidate`: applying them would
+                // destroy data on the destination on a whim — report instead
+                logger.file("warn", "replication: unhandled change-stream event", {
+                    collection: collection.slug,
+                    operationType: event?.operationType,
+                    ns: event?.ns,
+                });
         }
-        case "delete": {
-            const id = event.documentKey?._id;
-            if (id === undefined) return { written: false, deleted: false };
-            // `_id` comes back typed from the oplog: an `ObjectId` is deleted as an
-            // `ObjectId`, with no string round-trip
-            await withRetry(() => target.deleteOne({ _id: toId(id) }));
-            return { written: false, deleted: true };
-        }
-        default:
-            // `drop` / `rename` / `dropDatabase` / `invalidate`: applying them would
-            // destroy data on the destination on a whim — report instead
-            logger.file("warn", "replication: unhandled change-stream event", {
-                collection: collection.slug,
-                operationType: event?.operationType,
-                ns: event?.ns,
-            });
-            return { written: false, deleted: false };
     }
+
+    if (ops.length) {
+        await withRetry(() => target.bulkWrite(ops, { ordered: true }));
+    }
+    return out;
 }
 
 /**
@@ -643,27 +762,69 @@ async function watchCollection(
     let token: any = state?.resumeToken ?? null;
     let startAt: any = null;
     let lastFlush = 0;
+    let lastEventAt: Date | null = state?.lastEventAt ? new Date(state.lastEventAt) : null;
 
     // Nothing to resume from (first run, `seed()`, `reset()`): backfill first. The
     // stream's starting point is taken **before** it, so a write that lands while
     // the backfill runs is replayed by the stream afterwards instead of being lost
     // — the upsert is idempotent, a lost event is not.
+    //
+    // A failed backfill is **retried from its saved cursor** instead of letting the
+    // stream start beside it: the documents not yet copied would stay missing for
+    // ever (a change stream never looks back), and the first resume token would
+    // mark the collection as done.
     if (!token) {
         startAt = await currentOperationTime(tenant.database.db!);
-        try {
-            const { stats: backfill } = await backfillCollection(tenant, runtime, collection, config, key, meta);
-            Object.assign(stats, { ...backfill, deleted: 0 });
-        } catch (err: any) {
-            logger.file("error", "replication: backfill failed, watching from now", {
-                tenant: tenant.id,
-                destination: runtime.destination.id,
-                collection: collection.slug,
-                error: err?.message,
-            });
+        let retryMs = BACKFILL_RETRY_MS;
+        while (!stopped.value) {
+            try {
+                const { stats: backfill } = await backfillCollection(tenant, runtime, collection, config, key, meta);
+                Object.assign(stats, { ...backfill, deleted: 0 });
+                await meta.updateOne(
+                    { _id: stateId },
+                    { $set: { backfillDone: true, updatedAt: new Date() } },
+                    { upsert: true },
+                );
+                const known = stateSummaries.get(stateId);
+                rememberState(
+                    stateId,
+                    tenant.id,
+                    runtime.destination.id,
+                    collection.slug,
+                    known?.status ?? "idle",
+                    true,
+                    lastEventAt ?? known?.lastEventAt ?? null,
+                );
+                break;
+            } catch (err: any) {
+                logger.file("error", "replication: backfill failed, retrying from cursor", {
+                    tenant: tenant.id,
+                    destination: runtime.destination.id,
+                    collection: collection.slug,
+                    retryInMs: retryMs,
+                    error: err?.message,
+                });
+                await markError(meta, stateId, `backfill: ${err?.message ?? String(err)}`).catch(() => {});
+                await Bun.sleep(retryMs);
+                retryMs = Math.min(retryMs * 2, WATCH_MAX_BACKOFF_MS);
+            }
         }
+        if (stopped.value) return;
         state = (await meta.findOne({ _id: stateId })) as ReplicationState | null;
         token = state?.resumeToken ?? null;
     }
+
+    // A stream is quiet between two events: the state must not wait for the next one
+    // to carry the token, the counters and the lag. A light timer flushes it at most
+    // every `STATE_FLUSH_MS` while the watcher runs.
+    const flushTimer = setInterval(() => {
+        if (stopped.value) return;
+        const now = Date.now();
+        if (now - lastFlush < STATE_FLUSH_MS) return;
+        lastFlush = now;
+        saveWatchState(meta, stateId, tenant, runtime, collection, key, token, stats, "watching", lastEventAt).catch(() => {});
+    }, STATE_FLUSH_MS);
+    (flushTimer as any)?.unref?.();
 
     let backoff = WATCH_BACKOFF_MS;
     while (!stopped.value) {
@@ -673,25 +834,44 @@ async function watchCollection(
                 // We replace the whole document on the target, so an update must carry
                 // its post-image rather than just the delta
                 fullDocument: "updateLookup",
-                // No `maxAwaitTimeMS` here: it must stay below the client's `timeoutMS`
-                // (the driver refuses a tailable awaitData cursor otherwise) and the
-                // default 1s server-side wait is what we want anyway
+                // No `maxAwaitTimeMS` here: the default 1s server-side wait is what we
+                // want anyway, and the stream is opened on the tenant's own client — a
+                // tenant `socketTimeoutMS` must stay above that wait
                 ...(token ? { resumeAfter: token } : startAt ? { startAtOperationTime: startAt } : {}),
             } as any);
             openStreams.add(stream);
             backoff = WATCH_BACKOFF_MS;
 
-            for await (const event of stream) {
+            while (!stopped.value) {
+                const first = await stream.next();
+                if (!first) break;
                 if (stopped.value) break;
-                const { written, deleted } = await applyChangeEvent(target, collection, event);
-                if (written) stats.inserted += 1;
-                if (deleted) stats.deleted += 1;
-                if (event?._id) token = event._id;
+
+                // Drain whatever the stream has ready: a burst (an `insertMany`, a TTL
+                // sweep) becomes one `bulkWrite` instead of one round-trip per event.
+                // Order is kept — `next()` / `tryNext()` are awaited one after the other
+                // and the bulk is `ordered: true`.
+                const batch: any[] = [first];
+                while (batch.length < STREAM_BATCH_MAX && !stopped.value) {
+                    const more = await stream.tryNext();
+                    if (!more) break;
+                    batch.push(more);
+                }
+
+                const { inserted, updated, deleted } = await applyChangeBatch(target, collection, batch);
+                stats.inserted += inserted;
+                stats.updated += updated;
+                stats.deleted += deleted;
+                stats.batches += 1;
+
+                const lastEvent = batch[batch.length - 1];
+                if (lastEvent?._id) token = lastEvent._id;
+                lastEventAt = clusterTimeToDate(lastEvent?.clusterTime) ?? lastEventAt;
 
                 const now = Date.now();
                 if (now - lastFlush >= STATE_FLUSH_MS) {
                     lastFlush = now;
-                    await saveWatchState(meta, stateId, tenant, runtime, collection, key, token, stats, "watching");
+                    await saveWatchState(meta, stateId, tenant, runtime, collection, key, token, stats, "watching", lastEventAt);
                 }
             }
         } catch (err: any) {
@@ -731,12 +911,14 @@ async function watchCollection(
         }
     }
 
+    clearInterval(flushTimer);
+
     // Do not resurrect a state deleted underneath us (`reset()`): only refresh a
     // position that is still there — the next run replays from its own last durable
     // token, and every write is idempotent
     const alive = await meta.findOne({ _id: stateId }, { projection: { _id: 1 } });
     if (alive) {
-        await saveWatchState(meta, stateId, tenant, runtime, collection, key, token, stats, "idle").catch(() => {});
+        await saveWatchState(meta, stateId, tenant, runtime, collection, key, token, stats, "idle", lastEventAt).catch(() => {});
     }
 }
 
@@ -1029,6 +1211,15 @@ async function resetReplication(
     const stateRes = await meta.deleteMany(stateFilter);
     const state = stateRes.deletedCount ?? 0;
 
+    // The in-memory mirror of `_replication_` follows: a reset collection is gone
+    // until the watcher writes its next state.
+    for (const [stateId, summary] of [...stateSummaries]) {
+        if (summary.tenant !== tenantId) continue;
+        if (opts?.destination && summary.destination !== opts.destination) continue;
+        if (opts?.collection && summary.collection !== opts.collection) continue;
+        stateSummaries.delete(stateId);
+    }
+
     logger.file("replication: reset", {
         tenant: tenantId,
         destination: opts?.destination ?? null,
@@ -1103,6 +1294,8 @@ async function seedReplication(
                         cursor,
                         status: "idle",
                         lastError: null,
+                        // The seeded position is a backfill starting point again
+                        backfillDone: false,
                         updatedAt: now,
                     },
                     // The seeded position **replaces** the stream's: a leftover resume
@@ -1113,6 +1306,7 @@ async function seedReplication(
                 },
                 { upsert: true },
             );
+            rememberState(stateId, tenantId, destination.id, collection.slug, "idle", false, null);
             seeded++;
         }
     }
@@ -1208,6 +1402,7 @@ async function stopReplication(): Promise<void> {
     runtimes.clear();
     ensured.clear();
     changeStreamSupport.clear();
+    stateSummaries.clear();
     started = false;
 }
 
@@ -1219,4 +1414,5 @@ export {
     getReplicationState,
     resetReplication,
     seedReplication,
+    replicationMetrics,
 };

@@ -11,7 +11,7 @@ import type { Agent } from "../lib/agent";
  * `'openai'` (the default) also covers every OpenAI-compatible gateway
  * (Groq, Mistral, OpenRouter, Ollama, LM Studio, vLLM…) — only `baseUrl` changes.
  */
-export type AgentProtocol = "openai" | "anthropic";
+export type AgentProtocol = "openai" | "openai-responses" | "anthropic";
 
 /**
  * @deprecated Renamed to `AgentProtocol` — the field was named after a property
@@ -34,6 +34,62 @@ export type AgentCompatible = AgentProtocol;
  * `ANTEROS_AI_API_KEY`, then `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` according to
  * `protocol`. It is therefore never required in the source.
  */
+/** Hosted tools the provider runs for the agent (`openai-responses`). */
+export type AgentWebSearchCapability = boolean | { allowedDomains?: string[] };
+
+export type AgentFileSearchCapability = {
+    /** Vector stores the provider searches (created with the provider's API). */
+    vectorStoreIds: string[];
+    /** Passages returned per query (provider default when omitted). */
+    maxResults?: number;
+};
+
+export type AgentCapabilities = {
+    /** Provider-run web search, with citations. */
+    webSearch?: AgentWebSearchCapability;
+    /** Provider-run retrieval over vector stores. */
+    fileSearch?: AgentFileSearchCapability;
+    /** Provider-run code execution (a sandbox owned by the provider). */
+    codeExecution?: boolean | {
+        /** Store downloaded artifacts in this **file collection** (needs `rest`). */
+        collection?: string;
+        /** Cap on one downloaded artifact, in bytes (default 20 MB). */
+        maxBytes?: number;
+        /**
+         * Allow an artifact URL that resolves to a private address (loopback, LAN,
+         * link-local, cloud metadata). Default `false`: downloads are HTTPS-only,
+         * DNS-checked, and every redirect is re-validated — a compromised provider
+         * cannot turn the server into an SSRF proxy. Turn it on only for a local or
+         * self-hosted provider you control.
+         */
+        allowPrivateUrl?: boolean;
+    };
+};
+
+/** One source a hosted tool cited — a URL or a file passage. */
+export type AgentCitation = {
+    kind: "url" | "file";
+    url?: string;
+    title?: string;
+    fileId?: string;
+    filename?: string;
+    score?: number;
+    text?: string;
+    startIndex?: number;
+    endIndex?: number;
+};
+
+/** What a hosted code execution produced — logs, or a file the provider holds. */
+export type AgentArtifact = {
+    kind: "log" | "image" | "file";
+    text?: string;
+    fileId?: string;
+    mimeType?: string;
+    url?: string;
+    /** Set once the artifact was copied into a file collection. */
+    stored?: { id: string; filename?: string; url?: string };
+};
+
 export type AgentProvider = {
     /** Model id sent to the API (e.g. `gpt-4o-mini`, `claude-sonnet-4-5`). */
     model: string;
@@ -42,7 +98,9 @@ export type AgentProvider = {
     /**
      * Wire protocol of the endpoint (default `'openai'`). `'openai'` is the
      * Chat Completions API — the one every OpenAI-compatible gateway
-     * (Groq, Mistral, Ollama…) speaks too — `'anthropic'` is the Messages API.
+     * (Groq, Mistral, Ollama…) speaks too — `'anthropic'` is the Messages API, and
+     * `'openai-responses'` the Responses API (server-side state, reasoning items,
+     * hosted tools; OpenAI/Azure only).
      */
     protocol?: AgentProtocol;
     /**
@@ -56,6 +114,12 @@ export type AgentProvider = {
     headers?: Record<string, string>;
     /** Sampling and transport — `{ temperature, maxTokens, topP, timeout, retries }`. */
     options?: AgentOptions;
+    /**
+     * **Hosted tools** the provider runs itself — web search, file search, code
+     * execution. Supported by `protocol: 'openai-responses'`; another protocol
+     * refuses the run with `AGENT_CAPABILITY_UNSUPPORTED` rather than ignoring it.
+     */
+    capabilities?: AgentCapabilities;
     /**
      * Tried **in order** when the primary fails for a reason another endpoint may not
      * have: `429`, `5xx`, a network error or a timeout. `options` are merged over the
@@ -95,7 +159,12 @@ export type AgentPricing = {
 export type AgentGuardrail = {
     /** Named in the error, so a failing check is identifiable. */
     name: string;
-    check: (value: string, ctx: AgentGuardrailContext) => void | Promise<void>;
+    /**
+     * Throws to block; may also **return a string** to replace the value — a
+     * masking guardrail (PII `action: 'mask'`) hands the rewritten text back to the
+     * runtime, which uses it in place of the original.
+     */
+    check: (value: string, ctx: AgentGuardrailContext) => string | void | Promise<string | void>;
 };
 
 /** Where a guardrail runs. The lists are additive: declaration first, then the call. */
@@ -147,6 +216,13 @@ export type AgentOptions = {
     /** Retries on network errors, 429 and 5xx (default 2). */
     retries?: number;
     /**
+     * Client-side rate limit for this provider origin, in **requests per minute**
+     * (`{ rpm, burst }` for a custom burst; default `max(1, ceil(rpm / 6))`).
+     * A token bucket spaces the calls before they reach the provider; unset = no
+     * local bucket. The provider's `Retry-After` is honoured on 429/503 either way.
+     */
+    rateLimit?: number | { rpm?: number; burst?: number };
+    /**
      * Mark the stable prefix of the prompt for the provider's **prompt cache**
      * (default `false`). Anthropic only: a `cache_control` breakpoint is set on the
      * system prompt (instructions + skills + working memory) and on the last tool,
@@ -155,6 +231,25 @@ export type AgentOptions = {
      * Ignored by an OpenAI-compatible gateway, which caches on its own.
      */
     cache?: boolean;
+    /**
+     * Keep the conversation **server-side** with the Responses API (default `false`).
+     * Only `'openai-responses'`: when `true` and a `thread` is set, the adapter keeps
+     * `previous_response_id` per thread (in process) and sends only the new turns.
+     */
+    store?: boolean;
+    /**
+     * USD **per call** of a provider-hosted tool — added to `usage.cost` and
+     * reported in `usage.hosted`. No default: hosted pricing changes by provider.
+     */
+    hostedPricing?: { webSearch?: number; fileSearch?: number; codeExecution?: number };
+    /**
+     * Ask the provider for **strict** schemas (default `false`). On OpenAI-compatible
+     * gateways the decoder is constrained: every property is `required`, an object
+     * closes its shape (`additionalProperties: false`), and an optional property
+     * becomes nullable. A gateway that refuses `strict` is retried once without it.
+     * Anthropic has no equivalent — the schema stays advisory.
+     */
+    strict?: boolean;
 };
 
 /** Text part of a multimodal message. */
@@ -262,6 +357,11 @@ export type AgentAssistantMessage = {
      * signed blocks to be echoed back when a tool round continues a thinking turn.
      */
     thinking?: AgentThinkingBlock[];
+    /**
+     * Hosted-tool items (`web_search_call`, `file_search_call`, …), kept **raw** and
+     * echoed back when the provider does not store the conversation (`store: false`).
+     */
+    providerItems?: any[];
     name?: string;
 };
 
@@ -374,10 +474,16 @@ export type AgentToolResultEntry = {
      */
     errorCode?: string;
     durationMs: number;
+    /**
+     * The caller approved the call with **different arguments** (`AgentApprovalDecision`)
+     * — `args` is what the tool received. The original arguments are in the
+     * conversation (`toolCalls`), so a modified decision is traceable both ways.
+     */
+    argsModified?: boolean;
 };
 
 /** Normalized finish reason (`'max_steps'` is added by the agent itself). */
-export type AgentFinishReason = "stop" | "tool_use" | "length" | "content_filter" | "aborted" | "error" | "max_steps";
+export type AgentFinishReason = "stop" | "tool_use" | "length" | "content_filter" | "aborted" | "error" | "max_steps" | "budget" | "approval_required" | "question_required";
 
 export type AgentUsage = {
     inputTokens: number;
@@ -387,6 +493,8 @@ export type AgentUsage = {
     requests: number;
     /** USD, when the provider declares `pricing` (delegated runs included). */
     cost?: number;
+    /** Calls made to a provider-hosted tool, and what they were priced at. */
+    hosted?: { webSearch: number; fileSearch: number; codeExecution: number; cost?: number };
 };
 
 /** One model call of a run, with the tools it asked for. */
@@ -846,6 +954,37 @@ export type AgentPendingApproval = {
 };
 
 /**
+ * What a caller answers for one pending call:
+ * - `true` / `false` — approve or refuse as the model asked;
+ * - `{ allow, args }` — **approve with different arguments** (F11): `args` replaces the
+ *   arguments the model produced before the tool runs. `allow: false` refuses.
+ */
+export type AgentApprovalDecision =
+    | boolean
+    | {
+          /** `false` refuses; omitted or `true` runs the tool. */
+          allow?: boolean;
+          /** Replacement arguments — they are what the tool receives (and what the trace/audit sees). */
+          args?: Record<string, any>;
+      };
+
+/** A question the model asked through the generated `ask_user` tool (F10). */
+export type AgentPendingQuestion = {
+    toolCallId: string;
+    question: string;
+    /** Suggested answers, when the model gave some. */
+    options?: string[];
+};
+
+/** Options of the generated `ask_user` tool (F10). */
+export type AgentAskUserOptions = {
+    /** Tool name the model sees (default `'ask_user'`). */
+    toolName?: string;
+    /** Description shown to the model — say when to ask. */
+    description?: string;
+};
+
+/**
  * What a paused run needs to go on: **the conversation it stopped on**, and one
  * decision per pending call.
  *
@@ -866,8 +1005,13 @@ export type AgentPendingApproval = {
 export type AgentResume = {
     /** The conversation to continue — `result.messages` of the paused run. */
     messages: AgentMessage[] | AgentMessageInput[];
-    /** One decision per pending call, by `toolCallId` — `true` runs it, `false` refuses it. */
-    decisions: Record<string, boolean>;
+    /** One decision per pending call, by `toolCallId` — see `AgentApprovalDecision`. */
+    decisions?: Record<string, AgentApprovalDecision>;
+    /**
+     * Answers to the `ask_user` questions of a paused run (F10), by `toolCallId`.
+     * A question left without an answer keeps the run paused.
+     */
+    answers?: Record<string, string>;
 };
 
 /**
@@ -930,6 +1074,12 @@ export type AgentCallOptions = {
     provider?: Partial<AgentProvider>;
     /** Override the instructions for this run. */
     instructions?: string;
+    /**
+     * Add the generated `ask_user` tool for this run (F10) — the model can ask a
+     * clarifying question, the run pauses with `finishReason: 'question_required'`
+     * and `result.pendingQuestions`, and resumes with `resume.answers`.
+     */
+    askUser?: boolean | AgentAskUserOptions;
     /**
      * Files and images sent with this run — a path (server-side) or a
      * `File`/`Blob`/base64 payload (front-end, SDK).
@@ -1102,7 +1252,7 @@ export type AgentTraceEvent =
     | { type: "run.start"; at: number; agentId?: string; runId?: string; thread?: string; resource?: string }
     | { type: "step.start"; at: number; step: number }
     | { type: "model.end"; at: number; step: number; durationMs: number; model: string; usage: AgentUsage; finishReason: string }
-    | { type: "tool.start"; at: number; step: number; tool: string; toolCallId: string }
+    | { type: "tool.start"; at: number; step: number; tool: string; toolCallId: string; argsModified?: boolean }
     | { type: "tool.end"; at: number; step: number; tool: string; toolCallId: string; durationMs: number; errorCode?: string }
     | { type: "run.end"; at: number; finishReason: string; durationMs: number; usage: AgentUsage; toolStats: AgentToolStats; error?: string };
 
@@ -1123,6 +1273,10 @@ export type AgentGenerateResult<T = any> = {
     messages: AgentMessage[];
     /** The model that answered (a fallback may have been used). */
     model?: string;
+    /** Sources cited by a hosted tool (`web_search`, `file_search`), in order. */
+    citations?: AgentCitation[];
+    /** Logs and files produced by hosted code execution. */
+    artifacts?: AgentArtifact[];
     /** Present when the run stopped on a budget rather than on an answer. */
     budget?: { limit: "tokens" | "cost" | "duration"; value: number };
     /**
@@ -1131,6 +1285,12 @@ export type AgentGenerateResult<T = any> = {
      * Resume the run with `{ resume: { messages, decisions } }`.
      */
     pendingApprovals?: AgentPendingApproval[];
+    /**
+     * Questions waiting for the caller (F10) — present (and `finishReason`
+     * `'question_required'`) when the model called the generated `ask_user` tool.
+     * Resume with `{ resume: { messages, answers } }`.
+     */
+    pendingQuestions?: AgentPendingQuestion[];
     error?: string;
 };
 
@@ -1167,6 +1327,10 @@ export type AgentStreamResult<T = any> = {
     toolResults: Promise<AgentToolResultEntry[]>;
     /** Aggregate of every tool call of the run — same as `generate()`. */
     toolStats: Promise<AgentToolStats>;
+    /** Hosted-tool citations of the run — same as `generate()`. */
+    citations: Promise<AgentCitation[] | undefined>;
+    /** Hosted-tool artifacts (logs/files) — same as `generate()`. */
+    artifacts: Promise<AgentArtifact[] | undefined>;
     /** The model that answered (a fallback may have been used). */
     model: Promise<string | undefined>;
     /** Present when the run stopped on a budget. */
@@ -1427,6 +1591,12 @@ export type AgentConfig = {
     contextTokens?: number;
     /** Guardrails of every run — input before the first call, output before the answer. */
     guardrails?: AgentGuardrails;
+    /**
+     * Add the generated `ask_user` tool to every run of this agent (F10): the model
+     * can ask the caller a clarifying question, the run pauses with
+     * `finishReason: 'question_required'`, and resumes with `resume.answers`.
+     */
+    askUser?: boolean | AgentAskUserOptions;
     /** Store a failed run's conversation by default — see `AgentCallOptions`. */
     savePartial?: boolean;
     /**

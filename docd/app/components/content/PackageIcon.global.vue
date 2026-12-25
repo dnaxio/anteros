@@ -1,6 +1,11 @@
 <template>
   <Icon
-    v-if="name === 'duckdb'"
+    v-if="name === 'mdb'"
+    name="simple-icons:mongodb"
+    class="size-6 text-muted-foreground"
+  />
+  <Icon
+    v-else-if="name === 'duckdb'"
     name="simple-icons:duckdb"
     class="size-6 text-muted-foreground"
   />
@@ -16,6 +21,6 @@
 
   defineProps<{
     /** First-party package whose icon to render. */
-    name: "duckdb" | "sdk";
+    name: "duckdb" | "sdk" | "mdb";
   }>();
 </script>

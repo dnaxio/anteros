@@ -28,6 +28,9 @@ export type OptionKey =
   | "git"
   | "entry"
   | "watch"
+  | "dry"
+  | "to"
+  | "steps"
 
 /** Normalized command-line options. */
 export interface Options {
@@ -50,6 +53,11 @@ export interface Options {
   /** `anteros dev` */
   entry?: string
   watch?: boolean
+
+  /** `anteros migrate` / `migrate:rollback` */
+  dry?: boolean
+  to?: string
+  steps?: number
 }
 
 export interface UsedFlag {

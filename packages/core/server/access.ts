@@ -53,14 +53,18 @@ async function evaluateAccess(
         throw new AppError('Access denied', { status: 401, code: 'ACCESS_DENIED' });
     }
 
-    const hasWildcard = access['*'] !== undefined;
-    const hasSpecific = access[operation] !== undefined;
+    // Own properties only: a rule is what the collection declared, never a key
+    // inherited from Object.prototype (a polluted prototype must not grant access).
+    const wildcard = Object.hasOwn(access, '*') ? access['*'] : undefined;
+    const specific = Object.hasOwn(access, operation) ? access[operation] : undefined;
+    const hasWildcard = wildcard !== undefined;
+    const hasSpecific = specific !== undefined;
 
     if (!hasWildcard && !hasSpecific) {
         throw new AppError('Access denied', { status: 401, code: 'ACCESS_DENIED' });
     }
 
-    const rule = hasSpecific ? access[operation] : access['*'];
+    const rule = hasSpecific ? specific : wildcard;
     if (rule === undefined) return;
 
     // Boolean `true` → allow without requiring a token
@@ -93,4 +97,50 @@ async function evaluateAccess(
     }
 }
 
-export { getAccessToken, errorResponse, evaluateAccess };
+/**
+ * #02 — `login` / `logout` run **before** `evaluateAccess`, so `api.access` was
+ * never consulted for them: `{ login: false }` silently did nothing. A rule
+ * declared **explicitly** for one of those actions is honoured here, with two
+ * differences that keep a login possible:
+ *
+ * - the wildcard `*` never applies — a `*` function requiring a token would make
+ *   `login` unreachable (there is no token yet);
+ * - a function rule does not require a token: the action is what hands one out.
+ *   The rule still receives `token` (`{ value, decoded, provided, expired }`), so
+ *   it can inspect an expired one or decide on the payload.
+ *
+ * No rule → allowed: `login` / `logout` stay public by default (rate limit +
+ * per-account lockout are their gate).
+ */
+async function evaluateSessionAccess(
+    access: { [key: string]: boolean | ((ctx: any) => boolean | Promise<boolean>) | undefined } | undefined,
+    operation: string,
+    rest: InstanceType<typeof useRest>,
+    label: string,
+    c: any,
+    extra: Record<string, any> = {},
+): Promise<void> {
+    if (!access || !Object.hasOwn(access, operation)) return;
+    const rule = access[operation];
+    if (rule === undefined) return;
+
+    if (typeof rule === 'boolean') {
+        if (!rule) {
+            throw new AppError(`${label} not allowed`, { status: 401, code: 'ACCESS_DENIED' });
+        }
+        return;
+    }
+
+    const allowed = await (rule as Function)({
+        rest,
+        error: fn.error,
+        jwt: func.jwt,
+        token: getAccessToken(c),
+        ...extra,
+    });
+    if (!allowed) {
+        throw new AppError(`${label} not allowed`, { status: 401, code: 'ACCESS_DENIED' });
+    }
+}
+
+export { getAccessToken, errorResponse, evaluateAccess, evaluateSessionAccess };

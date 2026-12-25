@@ -766,14 +766,23 @@ export type DuckdbBatch = {
 export type DuckdbStreamOptions = {
     /** Stop the stream: the native result is closed, the connection released. */
     signal?: AbortSignal;
+    /**
+     * Bound values for `$1` / `$name` placeholders — same rules as `exec(sql, values)`:
+     * a local instance binds them, an attached one inlines them as escaped literals
+     * and runs the statement in the client engine (Quack 2.0 cannot carry parameters
+     * to a remote catalog).
+     */
+    values?: any[] | Record<string, any>;
 };
 
 /** Live counters of one instance — what `db.stats()` returns. */
 export type DuckdbStats = {
-    /** Statements sent (local or remote), including the ones that failed. */
+    /** Statements sent (local or remote), including the ones that failed — one per logical call, a retry is not counted twice. */
     queries: number;
     /** Statements that failed. */
     errors: number;
+    /** Statements re-run after an automatic `reattach()` (see `autoReattach`). */
+    retries: number;
     /** Rows returned by `exec()` / `stream()`. */
     rows: number;
     /** Rows written by `ingest()` / `table.ingest()`. */
@@ -984,7 +993,14 @@ export type DuckdbBackupResult = {
 
 /** `new DuckdbQuackServer({ backup })` — the same snapshot, taken on a schedule. */
 export type DuckdbBackupSchedule = DuckdbBackupOptions & {
-    /** Interval — duration string ('15m', '1h', '24h') or ms. Default '1h'. */
+    /**
+     * Schedule — a duration (number of ms, or a string like `'15m'`, `'1h'`,
+     * `'24h'`) **or a 5-field cron expression** run by `Bun.cron` in the
+     * process's local time: `'0 0 * * 0'` = every Sunday at 00:00, `'0 0 * * 1'`
+     * = every Monday at 00:00, `'30 2 * * *'` = every day at 02:30. Default `'1h'`.
+     *
+     * Cron needs Bun (1.2+) and has minute granularity — no seconds field.
+     */
     every?: string | number;
     /** Take one snapshot right after the server starts. Default false. */
     onStart?: boolean;

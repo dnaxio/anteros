@@ -37,6 +37,8 @@ type FileApiAccess = {
 export type FileCollection = {
     /** Unique identifier used in routes: `/api/:tenant_id/upload/:slug` */
     slug: string;
+    /** Optional human-readable description of the collection (same as `Field.description`, exposed in the public config) */
+    description?: string;
     hooks?: {
         beforeOperation?: HooksCollection['beforeOperation'];
         afterOperation?: HooksCollection['afterOperation'];

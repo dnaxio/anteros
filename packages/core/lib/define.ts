@@ -241,6 +241,34 @@ function Task(task: TaskConfig): TaskConfig {
 
 
 
+import type { MigrationConfig } from "../types/migration";
+
+/**
+ * Declares a data migration — `{tenant.dir}/migrations/**\/*.migration.ts`.
+ *
+ * `up` transforms existing documents (rename, backfill, repair); `down` undoes
+ * it. `name` is **required** and is the ordering key (convention:
+ * `YYYY_MM_DD_slug`). A migration is applied once — its name is recorded in
+ * `_migrations_` — and its code is fingerprinted: editing an applied migration
+ * is refused (`MIGRATION_MODIFIED`).
+ *
+ * @example
+ * ```ts
+ * export default define.Migration({
+ *   name: "2026_12_23_add_devise",
+ *   up: ({ rest }) => rest.updateMany("produits", { devise: { $exists: false } }, { $set: { devise: "XOF" } }),
+ *   down: ({ rest }) => rest.updateMany("produits", {}, { $unset: { devise: "" } }),
+ * })
+ * ```
+ */
+function Migration(migration: MigrationConfig): MigrationConfig {
+    return {
+        ...migration,
+        enabled: migration.enabled ?? true,
+        _isMigration_: true,
+    };
+}
+
 export const define = {
     Server: Server,
     App: Server,
@@ -262,4 +290,5 @@ export const define = {
   Agent,
   Tool,
   Task,
+  Migration,
 }

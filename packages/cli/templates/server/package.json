@@ -8,7 +8,10 @@
   },
   "scripts": {
     "dev": "bun --watch index.ts",
-    "start": "bun run index.ts"
+    "start": "bun run index.ts",
+    "migrate": "bun index.ts --migrate",
+    "migrate:status": "bun index.ts --migrate-status",
+    "migrate:rollback": "bun index.ts --migrate-rollback"
   },
   "dependencies": {
     "@anteros/core": "{{coreVersion}}"

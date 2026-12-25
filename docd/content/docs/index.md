@@ -38,6 +38,7 @@ app.boot({
 | [Manage Data](/docs/manage-data/internal-api)           | The internal `rest` API, the HTTP REST API, and the `@anteros/sdk` client                                                                                                                                                                         |
 | [Query Language](/docs/query-language/query-predicates) | Query predicates, expressions, accumulators, and aggregate stages                                                                                                                                                                                 |
 | [Anteros CLI](/docs/cli/installation)                   | `ant` (framework)                                                                                                                                                                                                                                 |
+| [MongoDB — mdb](/docs/mdb/overview)                     | `@anteros/mdb` — install and manage MongoDB 8.x on Debian/Ubuntu servers: config, replica set, TLS, backups, deploy over ssh                                                                                                                       |
 | [Changelog](/docs/changelog/changelog)                  | Release notes and version history                                                                                                                                                                                                                 |
 
 ## Technology stack
