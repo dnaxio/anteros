@@ -29,7 +29,7 @@
           "default": "8.0",
           "description": "MongoDB series mdb installs: `8.0` or `8.3` (both editions — `8` is an alias of 8.0). mdb controls the supported versions."
         },
-        "pin": {
+        "aptHold": {
           "type": "boolean",
           "default": false,
           "description": "Hold the MongoDB packages after install (apt-mark hold)."
@@ -83,22 +83,22 @@
           "default": 27017,
           "description": "MongoDB port."
         },
-        "bind_ip": {
+        "bindIp": {
           "type": "string",
           "default": "127.0.0.1",
           "description": "Address(es) mongod listens on — comma-separated."
         },
-        "dbpath": {
+        "dbPath": {
           "type": "string",
           "default": "/var/lib/mongodb",
           "description": "Data directory."
         },
-        "logpath": {
+        "logPath": {
           "type": "string",
           "default": "/var/log/mongodb/mongod.log",
           "description": "Log file path."
         },
-        "logappend": {
+        "logAppend": {
           "type": "boolean",
           "default": true,
           "description": "Append to the log file instead of rotating on start."
@@ -110,7 +110,7 @@
             "reopen"
           ],
           "default": "rename",
-          "description": "Log rotation: `rename` (MongoDB renames the file to a timestamped one) or `reopen` (for an external logrotate — needs logappend = true)."
+          "description": "Log rotation: `rename` (MongoDB renames the file to a timestamped one) or `reopen` (for an external logrotate — needs logAppend = true)."
         },
         "journal": {
           "type": "boolean",
@@ -130,14 +130,25 @@
           "default": 65536,
           "description": "net.maxIncomingConnections."
         },
-        "authorization": {
+        "storageEngine": {
           "type": "string",
           "enum": [
-            "disabled",
-            "enabled"
+            "wiredTiger",
+            "inMemory"
           ],
-          "default": "disabled",
-          "description": "Access control: disabled | enabled (forced enabled for a replica set)."
+          "default": "wiredTiger",
+          "description": "Storage engine: wiredTiger (default) | inMemory (Percona Memory Engine)."
+        },
+        "inMemorySizeGB": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0,
+          "description": "Size of the in-memory engine (GB) — 0 = default."
+        },
+        "redactClientLogData": {
+          "type": "boolean",
+          "default": false,
+          "description": "Redact sensitive values in the log."
         },
         "setParameter": {
           "type": "object",
@@ -160,7 +171,7 @@
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Create the admin user on install and enable authorization."
+          "description": "Authentication: create the admin user on install and turn `security.authorization` on (a replica set always runs with it)."
         },
         "db": {
           "type": "string",
@@ -348,6 +359,152 @@
           },
           "default": [],
           "description": "Replica set members as host:port — empty = this host alone."
+        },
+        "initialSyncMethod": {
+          "type": "string",
+          "enum": [
+            "logical",
+            "fileCopyBased"
+          ],
+          "default": "logical",
+          "description": "Initial sync of a new replica set member: logical (default) | fileCopyBased (FCBIS, Percona)."
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "destination": {
+          "type": "string",
+          "enum": [
+            "console",
+            "file",
+            "syslog",
+            ""
+          ],
+          "default": "",
+          "description": "Audit log destination (Percona): \"\" (off) | console | file | syslog."
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "JSON",
+            "BSON"
+          ],
+          "default": "JSON",
+          "description": "Audit log format: JSON | BSON (file destination only)."
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "Audit log file path (audit.destination = file)."
+        },
+        "filter": {
+          "type": "string",
+          "default": "",
+          "description": "Audit filter as a JSON string, e.g. '{\"users.user\":\"tim\"}' (JSON format only)."
+        }
+      }
+    },
+    "profiling": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "off",
+            "slowOp",
+            "all"
+          ],
+          "default": "off",
+          "description": "Slow-query profiler mode (Percona): off | slowOp | all."
+        },
+        "slowOpThresholdMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 100,
+          "description": "Slow query threshold (ms)."
+        },
+        "rateLimit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 0,
+          "description": "Sample fast queries — 0 = off, 1..1000 (needs profiling.mode = all)."
+        }
+      }
+    },
+    "ldap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?(,[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?)*$",
+          "default": "",
+          "description": "LDAP servers (host[:port], comma-separated) (Percona) — enables PLAIN LDAP auth."
+        },
+        "transportSecurity": {
+          "type": "string",
+          "enum": [
+            "none",
+            "tls"
+          ],
+          "default": "none",
+          "description": "LDAP transport: none | tls."
+        },
+        "queryUser": {
+          "type": "string",
+          "default": "",
+          "description": "LDAP query user DN."
+        },
+        "queryPassword": {
+          "type": "string",
+          "default": "",
+          "description": "LDAP query user password."
+        },
+        "userToDNMapping": {
+          "type": "string",
+          "default": "",
+          "description": "JSON array of {match, substitution} mappings."
+        },
+        "authzQueryTemplate": {
+          "type": "string",
+          "default": "",
+          "description": "LDAP authorization query template — enables LDAP authorization."
+        }
+      }
+    },
+    "kerberos": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keytab": {
+          "type": "string",
+          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
+          "default": "",
+          "description": "Kerberos keytab path (KRB5_KTNAME) (Percona) — enables GSSAPI."
+        }
+      }
+    },
+    "awsIam": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable MONGODB-AWS authentication (Percona)."
+        },
+        "stsHost": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$|^[0-9a-fA-F:]+$",
+          "default": "",
+          "description": "Custom AWS STS endpoint."
         }
       }
     },
@@ -529,148 +686,6 @@
           "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
           "default": "",
           "description": "DuckDB journal path — empty = $XDG_STATE_HOME/mdb/mdb.duckdb."
-        }
-      }
-    },
-    "psmdb": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "storageEngine": {
-          "type": "string",
-          "enum": [
-            "wiredTiger",
-            "inMemory"
-          ],
-          "default": "wiredTiger",
-          "description": "Storage engine: wiredTiger | inMemory (Percona Memory Engine)."
-        },
-        "initialSyncMethod": {
-          "type": "string",
-          "enum": [
-            "logical",
-            "fileCopyBased"
-          ],
-          "default": "logical",
-          "description": "Initial sync of a new replica set member: logical (default) | fileCopyBased (FCBIS, Percona)."
-        },
-        "inMemorySizeGB": {
-          "type": "number",
-          "minimum": 0,
-          "default": 0,
-          "description": "Size of the in-memory engine (GB) — 0 = default."
-        },
-        "redactClientLogData": {
-          "type": "boolean",
-          "default": false,
-          "description": "Redact sensitive values in the log."
-        },
-        "auditDestination": {
-          "type": "string",
-          "enum": [
-            "console",
-            "file",
-            "syslog",
-            ""
-          ],
-          "default": "",
-          "description": "Audit log destination: \"\" (off) | console | file | syslog."
-        },
-        "auditFormat": {
-          "type": "string",
-          "enum": [
-            "JSON",
-            "BSON"
-          ],
-          "default": "JSON",
-          "description": "Audit log format: JSON | BSON."
-        },
-        "auditPath": {
-          "type": "string",
-          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
-          "default": "",
-          "description": "Audit log file path (auditDestination = file)."
-        },
-        "auditFilter": {
-          "type": "string",
-          "default": "",
-          "description": "Audit filter as a JSON string, e.g. '{\"users.user\":\"tim\"}'."
-        },
-        "profilingMode": {
-          "type": "string",
-          "enum": [
-            "off",
-            "slowOp",
-            "all"
-          ],
-          "default": "off",
-          "description": "Profiler mode: off | slowOp | all."
-        },
-        "slowOpThresholdMs": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 1000000,
-          "default": 100,
-          "description": "Slow query threshold (ms)."
-        },
-        "profilingRateLimit": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 1000,
-          "default": 0,
-          "description": "Sample fast queries — 0 = off, 1..1000."
-        },
-        "ldapServers": {
-          "type": "string",
-          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?(,[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?)*$",
-          "default": "",
-          "description": "LDAP servers (host[:port], comma-separated) — enables PLAIN LDAP auth."
-        },
-        "ldapTransportSecurity": {
-          "type": "string",
-          "enum": [
-            "none",
-            "tls"
-          ],
-          "default": "none",
-          "description": "LDAP transport: none | tls."
-        },
-        "ldapQueryUser": {
-          "type": "string",
-          "default": "",
-          "description": "LDAP query user DN."
-        },
-        "ldapQueryPassword": {
-          "type": "string",
-          "default": "",
-          "description": "LDAP query user password."
-        },
-        "ldapUserToDNMapping": {
-          "type": "string",
-          "default": "",
-          "description": "JSON array of {match, substitution} mappings."
-        },
-        "ldapAuthzQueryTemplate": {
-          "type": "string",
-          "default": "",
-          "description": "LDAP authorization query template."
-        },
-        "kerberosKeytab": {
-          "type": "string",
-          "pattern": "^(|/(?!.*\\.\\.)[A-Za-z0-9._/-]+)$",
-          "default": "",
-          "description": "Kerberos keytab path (KRB5_KTNAME) — enables GSSAPI."
-        },
-        "awsIam": {
-          "type": "boolean",
-          "default": false,
-          "description": "Enable MONGODB-AWS authentication."
-        },
-        "awsStsHost": {
-          "type": "string",
-          "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9._-]*(:[0-9]{1,5})?$|^[0-9a-fA-F:]+$",
-          "default": "",
-          "description": "Custom AWS STS endpoint."
         }
       }
     },

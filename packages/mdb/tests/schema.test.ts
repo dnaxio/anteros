@@ -165,14 +165,14 @@ describe("mdb config — the JSON Schema", () => {
         set("backup.keep", 12);
         set("backup.host", "db.example.com:27018");
         set("backup.hot", true);
-        set("psmdb.auditDestination", "file");
-        set("psmdb.auditPath", "/var/log/psmdb/audit.json");
-        set("psmdb.auditFilter", '{"users.user":"tim"}');
-        set("psmdb.ldapServers", "ldap.example.com:389,ldap2.example.com:389");
-        set("psmdb.ldapTransportSecurity", "tls");
-        set("psmdb.kerberosKeytab", "/etc/mongodb.keytab");
-        set("psmdb.awsIam", true);
-        set("psmdb.awsStsHost", "sts.example.com");
+        set("audit.destination", "file");
+        set("audit.path", "/var/log/psmdb/audit.json");
+        set("audit.filter", '{"users.user":"tim"}');
+        set("ldap.servers", "ldap.example.com:389,ldap2.example.com:389");
+        set("ldap.transportSecurity", "tls");
+        set("kerberos.keytab", "/etc/mongodb.keytab");
+        set("awsIam.enabled", true);
+        set("awsIam.stsHost", "sts.example.com");
         set("deploy.hosts", "root@mongo1.example.net:22,mongo2.example.net");
         set("deploy.identityFile", "/root/.ssh/mongodb");
         set("state.path", "/var/lib/mdb/mdb.duckdb");
@@ -194,7 +194,7 @@ describe("mdb config — the JSON Schema", () => {
             ["tls.mode", "sometimes"],
             ["backup.schedule", "yearly"],
             ["backup.time", "25:00"],
-            ["mongod.bind_ip", "127.0.0.1; rm -rf /".replace("; rm -rf /", "")], // valid — a plain host
+            ["mongod.bindIp", "127.0.0.1; rm -rf /".replace("; rm -rf /", "")], // valid — a plain host
             ["backup.host", "db; rm -rf /"],
             ["replicaSet.name", "rs 0"],
             ["deploy.user", "root; id"],

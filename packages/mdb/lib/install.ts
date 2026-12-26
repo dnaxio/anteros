@@ -98,7 +98,7 @@ export function writeConfCommand(config: MdbConfig, authorization?: "disabled" |
     return `sudo tee ${MONGOD_CONF_PATH} > /dev/null <<'EOF'\n${yaml.endsWith("\n") ? yaml : yaml + "\n"}EOF`;
 }
 
-/** `sudo apt-mark hold` on every installed `mongodb-*` package (`install.pin`). */
+/** `sudo apt-mark hold` on every installed `mongodb-*` package (`install.aptHold`). */
 export function pinCommand(): string {
     return "sudo apt-mark hold $(dpkg-query -W -f='${Package}\\n' 'mongodb-*' 2>/dev/null)";
 }
@@ -141,7 +141,7 @@ export function installPlan(options: InstallPlanOptions): PlanStep[] {
     // security.keyFile implies security.authorization — a replica set always runs with access control
     const replicaSet = Boolean(config.replicaSet.name);
     const auth = config.auth.enabled || replicaSet;
-    // [psmdb] features require the percona edition — fail the plan before a single step runs
+    // Percona-only features require the percona edition — fail the plan before a single step runs
     assertPsmdbEdition(config);
     if (replicaSet && config.auth.db !== "admin") {
         throw new MdbError(
@@ -216,7 +216,7 @@ export function installPlan(options: InstallPlanOptions): PlanStep[] {
 
     const steps: PlanStep[] = [...repoSteps];
 
-    if (config.install.pin) {
+    if (config.install.aptHold) {
         steps.push({
             id: "pin",
             title: "Pin the MongoDB packages (apt-mark hold)",
@@ -358,7 +358,7 @@ export function uninstallKept(config?: MdbConfig): Array<{ label: string; path: 
     if (config.encryption.enabled && config.encryption.type === "keyfile" && config.encryption.keyFile) {
         kept.push({ label: "encryption keyfile", path: config.encryption.keyFile });
     }
-    if (config.psmdb.kerberosKeytab) kept.push({ label: "Kerberos keytab", path: config.psmdb.kerberosKeytab });
+    if (config.kerberos.keytab) kept.push({ label: "Kerberos keytab", path: config.kerberos.keytab });
     return kept;
 }
 
@@ -453,11 +453,11 @@ export function uninstallPlan(options: UninstallOptions): PlanStep[] {
             });
         }
 
-        if (config?.psmdb.kerberosKeytab) {
+        if (config?.kerberos.keytab) {
             steps.push({
                 id: "purge-default",
                 title: "Delete /etc/default/mongod (KRB5_KTNAME) and the Kerberos keytab",
-                command: `sudo rm -f /etc/default/mongod ${shellQuote(config.psmdb.kerberosKeytab)}`,
+                command: `sudo rm -f /etc/default/mongod ${shellQuote(config.kerberos.keytab)}`,
             });
         }
     }

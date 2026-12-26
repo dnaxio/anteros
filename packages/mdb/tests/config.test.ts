@@ -37,8 +37,8 @@ describe("mdb config — JSON with $schema", () => {
         expect(parsed.install.version).toBe("8.0");
         expect(parsed.service.name).toBe("mongod");
         expect(parsed.mongod.port).toBe(27017);
-        expect(parsed.mongod.bind_ip).toBe("127.0.0.1");
-        expect(parsed.mongod.dbpath).toBe("/var/lib/mongodb");
+        expect(parsed.mongod.bindIp).toBe("127.0.0.1");
+        expect(parsed.mongod.dbPath).toBe("/var/lib/mongodb");
         expect(text.endsWith("\n")).toBe(true);
     });
 
@@ -52,7 +52,7 @@ describe("mdb config — JSON with $schema", () => {
     it("ignores $schema on read, fills the missing keys with defaults", () => {
         const config = parseConfig(JSON.stringify({ $schema: "./mdb.schema.json", mongod: { port: 27020 } }));
         expect(config.mongod.port).toBe(27020);
-        expect(config.mongod.bind_ip).toBe("127.0.0.1");
+        expect(config.mongod.bindIp).toBe("127.0.0.1");
         expect(config.install.version).toBe("8.0");
     });
 
@@ -194,22 +194,20 @@ describe("mdb config — JSON with $schema", () => {
 describe("mdb config — the extra sections and their validation", () => {
     it("defaults cover install, service, mongod, auth, tls, firewall and replicaSet", () => {
         const config = defaultConfig();
-        expect(config.install).toEqual({ edition: "mongodb", version: "8.0", pin: false, shell: true, tools: true });
+        expect(config.install).toEqual({ edition: "mongodb", version: "8.0", aptHold: false, shell: true, tools: true });
         expect(config.service).toEqual({ name: "mongod", enabled: true, restart: "on-failure" });
-        expect(config.mongod.authorization).toBe("disabled");
         expect(config.mongod.maxIncomingConnections).toBe(65536);
         expect(config.mongod.wiredTigerCacheSizeGB).toBe(0);
         expect(config.auth).toEqual({ enabled: false, db: "admin", username: "mdb_admin", password: "" });
         expect(config.tls.mode).toBe("disabled");
         expect(config.firewall).toEqual({ enabled: false, allow: [] });
-        expect(config.replicaSet).toEqual({ name: "", keyFile: "", members: [] });
+        expect(config.replicaSet).toEqual({ name: "", keyFile: "", members: [], initialSyncMethod: "logical" });
     });
 
     it("formatConfig round-trips every section through JSON", () => {
         const config = defaultConfig();
-        config.install.pin = true;
+        config.install.aptHold = true;
         config.mongod.wiredTigerCacheSizeGB = 0.5;
-        config.mongod.authorization = "enabled";
         config.auth.enabled = true;
         config.auth.password = "s3cret";
         config.tls.mode = "requireTLS";
@@ -228,24 +226,22 @@ describe("mdb config — the extra sections and their validation", () => {
 
     it("accepts booleans and enums as strings on `set`", () => {
         const config = defaultConfig();
-        setConfigValue(config, "install.pin", "true");
+        setConfigValue(config, "install.aptHold", "true");
         setConfigValue(config, "auth.enabled", "yes");
         setConfigValue(config, "mongod.journal", "0");
         setConfigValue(config, "tls.mode", "preferTLS");
         setConfigValue(config, "service.restart", "always");
-        setConfigValue(config, "mongod.authorization", "enabled");
 
-        expect(config.install.pin).toBe(true);
+        expect(config.install.aptHold).toBe(true);
         expect(config.auth.enabled).toBe(true);
         expect(config.mongod.journal).toBe(false);
         expect(config.tls.mode).toBe("preferTLS");
         expect(config.service.restart).toBe("always");
-        expect(config.mongod.authorization).toBe("enabled");
     });
 
     it("refuses a bad boolean, a bad enum, a bad number and a bad CIDR", () => {
         const config = defaultConfig();
-        expect(() => setConfigValue(config, "install.pin", "maybe")).toThrow(/true or false/);
+        expect(() => setConfigValue(config, "install.aptHold", "maybe")).toThrow(/true or false/);
         expect(() => setConfigValue(config, "tls.mode", "sometimes")).toThrow(/must be one of/);
         expect(() => setConfigValue(config, "mongod.wiredTigerCacheSizeGB", "-1")).toThrow(/>= 0/);
         expect(() => setConfigValue(config, "mongod.maxIncomingConnections", "0")).toThrow(/positive integer/);
@@ -263,7 +259,7 @@ describe("mdb config — the extra sections and their validation", () => {
     it("reads the extra sections from a TOML file", () => {
         const config = parseConfig(`
 [install]
-pin = true
+aptHold = true
 
 [auth]
 enabled = true
@@ -276,7 +272,7 @@ allow = ["10.0.0.0/8"]
 [tls]
 mode = "allowTLS"
 `);
-        expect(config.install.pin).toBe(true);
+        expect(config.install.aptHold).toBe(true);
         expect(config.auth.enabled).toBe(true);
         expect(config.firewall.allow).toEqual(["10.0.0.0/8"]);
         expect(config.tls.mode).toBe("allowTLS");

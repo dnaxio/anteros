@@ -195,7 +195,7 @@ export function backupCredentials(
 /** The `host:port` a backup/restore talks to — `[backup] host/port`, else this server. */
 export function backupTarget(config: MdbConfig): { host: string; port: number; external: boolean } {
     const external = config.backup.host !== "";
-    const first = (config.mongod.bind_ip ?? "").split(",")[0]!.trim();
+    const first = (config.mongod.bindIp ?? "").split(",")[0]!.trim();
     const localHost = !first || first === "0.0.0.0" || first === "::" ? "127.0.0.1" : first;
     const host = external ? config.backup.host : localHost;
     const port = config.backup.port > 0 ? config.backup.port : config.mongod.port;
@@ -206,7 +206,7 @@ export function backupTarget(config: MdbConfig): { host: string; port: number; e
  * The `mongodb://` URI mongodump / mongorestore connect to.
  *
  * Target: `[backup] host` + `backup.port` when set (a remote server), else this
- * host (`mongod.bind_ip` / `127.0.0.1`) on `mongod.port`.
+ * host (`mongod.bindIp` / `127.0.0.1`) on `mongod.port`.
  * Credentials: the dedicated backup user if `backup.username` is set, the admin
  * otherwise — only when `auth.enabled`.
  */
@@ -570,7 +570,7 @@ export function isHotArchive(file: string): boolean {
  */
 export function hotRestorePlan(config: MdbConfig, file: string): PlanStep[] {
     const service = config.service.name;
-    const dbpath = config.mongod.dbpath;
+    const dbpath = config.mongod.dbPath;
     return [
         {
             id: "restore-verify",

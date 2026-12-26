@@ -116,7 +116,7 @@ export async function runDoctor(config: MdbConfig, options: DoctorOptions = {}):
 
     // 6. free disk space next to the data directory
     {
-        const dbpath = config.mongod.dbpath;
+        const dbpath = config.mongod.dbPath;
         const { code, out } = await exec(`(df -Pk '${dbpath}' 2>/dev/null || df -Pk /) | tail -1`);
         const lastLine = out.trim().split("\n").pop() ?? "";
         const fields = lastLine.trim().split(/\s+/);
@@ -139,7 +139,7 @@ export async function runDoctor(config: MdbConfig, options: DoctorOptions = {}):
 
     // 7. the data directory
     {
-        const dbpath = config.mongod.dbpath;
+        const dbpath = config.mongod.dbPath;
         const { code } = await exec(`test -d '${dbpath}'`);
         results.push(
             code === 0

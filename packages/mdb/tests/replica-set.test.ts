@@ -26,7 +26,7 @@ function withReplica() {
 describe("replicaSet — config", () => {
     it("defaults: no name, no keyfile, no members (standalone)", () => {
         const config = defaultConfig();
-        expect(config.replicaSet).toEqual({ name: "", keyFile: "", members: [] });
+        expect(config.replicaSet).toEqual({ name: "", keyFile: "", members: [], initialSyncMethod: "logical" });
     });
 
     it("accepts a list of host:port members, comma-separated or as a TOML array", () => {
@@ -77,12 +77,12 @@ describe("replicaSet — members and rs.initiate document", () => {
     it("defaults to this host:mongod.port (0.0.0.0 → 127.0.0.1, IPv6 bracketed)", () => {
         const config = defaultConfig();
         expect(defaultReplicaMember(config)).toBe("127.0.0.1:27017");
-        config.mongod.bind_ip = "0.0.0.0";
+        config.mongod.bindIp = "0.0.0.0";
         expect(defaultReplicaMember(config)).toBe("127.0.0.1:27017");
-        config.mongod.bind_ip = "10.0.0.5";
+        config.mongod.bindIp = "10.0.0.5";
         config.mongod.port = 27018;
         expect(defaultReplicaMember(config)).toBe("10.0.0.5:27018");
-        config.mongod.bind_ip = "2001:db8::5";
+        config.mongod.bindIp = "2001:db8::5";
         expect(defaultReplicaMember(config)).toBe("[2001:db8::5]:27018");
     });
 
@@ -136,7 +136,6 @@ describe("replicaSet — members and rs.initiate document", () => {
 describe("replicaSet — mongod.conf", () => {
     it("writes security.keyFile (not under replication) and authorization: enabled", () => {
         const config = withReplica();
-        config.mongod.authorization = "disabled"; // ignored — keyFile implies authorization
         const yaml = mongodConf(config);
         expect(yaml).toContain("security:");
         expect(yaml).toContain("  authorization: enabled");

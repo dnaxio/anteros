@@ -37,7 +37,7 @@ describe("mdb uninstall — complete removal", () => {
 
     it("--purge adds the config dir, the keyfiles, the journal, the archives and /etc/default/mongod", () => {
         const config = fullConfig();
-        config.psmdb.kerberosKeytab = "/etc/krb5.keytab";
+        config.kerberos.keytab = "/etc/krb5.keytab";
         const plan = uninstallPlan({
             version: parseMongoVersion("8.0"),
             dbpath: "/data/db",

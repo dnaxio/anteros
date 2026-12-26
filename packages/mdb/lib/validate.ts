@@ -36,9 +36,9 @@ export function validateConfig(config: MdbConfig): ValidationIssue[] {
 
     // log rotation
     collect(issues, () => {
-        if (mongod.logRotate === "reopen" && !mongod.logappend) {
+        if (mongod.logRotate === "reopen" && !mongod.logAppend) {
             throw new MdbError(
-                "mongod.logRotate is 'reopen' but mongod.logappend is false — reopening the log file needs logAppend: true " +
+                "mongod.logRotate is 'reopen' but mongod.logAppend is false — reopening the log file needs logAppend: true " +
                     "(otherwise mongod truncates it on start)",
                 "LOG_ROTATE_APPEND_REQUIRED",
             );
@@ -105,7 +105,7 @@ export function validateConfig(config: MdbConfig): ValidationIssue[] {
     // [encryption] — edition guard (+ its own missing-file rules)
     collect(issues, () => encryptionBlock(config));
 
-    // [psmdb] — edition guard, audit, profiler, JSON fields, in-memory engine…
+    // Percona features — edition guard, audit, profiler, JSON fields, in-memory engine…
     let psmdb: Record<string, any> | null = null;
     try {
         psmdb = psmdbDoc(config);
@@ -114,13 +114,13 @@ export function validateConfig(config: MdbConfig): ValidationIssue[] {
         else throw err;
     }
 
-    // [mongod.setParameter] against what [psmdb] already owns
+    // [mongod.setParameter] against what the auth features already own
     collect(issues, () => {
         const owned = Object.keys((psmdb?.setParameter as Record<string, unknown> | undefined) ?? {});
         for (const name of Object.keys(config.mongod.setParameter ?? {})) {
             if (owned.includes(name)) {
                 throw new MdbError(
-                    `setParameter '${name}' is already set by [psmdb] — remove it from [mongod.setParameter] or turn the feature off`,
+                    `setParameter '${name}' is already set by an auth feature (ldap / kerberos / awsIam / fileCopyBased) — remove it from [mongod.setParameter] or turn the feature off`,
                     "SETPARAMETER_CONFLICT",
                 );
             }

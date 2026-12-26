@@ -47,7 +47,7 @@ export function logsCommand(config: MdbConfig, options: LogsOptions = {}): strin
                 "LOGS_SINCE_JOURNAL",
             );
         }
-        command = `sudo tail -n ${lines}${follow} ${shellQuote(config.mongod.logpath)}`;
+        command = `sudo tail -n ${lines}${follow} ${shellQuote(config.mongod.logPath)}`;
     }
 
     if (grep) {

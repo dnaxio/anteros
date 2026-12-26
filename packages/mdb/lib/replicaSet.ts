@@ -31,7 +31,7 @@ export function replicaSetEnabled(config: MdbConfig): boolean {
 
 /** The member host:port this server advertises by default — `bind_ip:port`, 0.0.0.0 → 127.0.0.1. */
 export function defaultReplicaMember(config: MdbConfig): string {
-    const first = (config.mongod.bind_ip ?? "").split(",")[0]!.trim();
+    const first = (config.mongod.bindIp ?? "").split(",")[0]!.trim();
     const host = !first || first === "0.0.0.0" || first === "::" ? "127.0.0.1" : first;
     const formatted = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
     return `${formatted}:${config.mongod.port}`;

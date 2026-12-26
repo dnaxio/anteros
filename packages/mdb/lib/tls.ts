@@ -108,7 +108,7 @@ export function isIpHost(host: string): boolean {
 
 /**
  * The hosts the server certificate is valid for — `--host` (comma-separated) when given,
- * otherwise derived from the config: `mongod.bind_ip` (0.0.0.0 / :: skipped), 127.0.0.1,
+ * otherwise derived from the config: `mongod.bindIp` (0.0.0.0 / :: skipped), 127.0.0.1,
  * localhost, the hostname and the replica set members' hosts.
  */
 export function tlsHosts(config: MdbConfig, override?: string, hostname = osHostname()): string[] {
@@ -119,7 +119,7 @@ export function tlsHosts(config: MdbConfig, override?: string, hostname = osHost
             if (host) out.add(host);
         }
     } else {
-        for (const part of (config.mongod.bind_ip ?? "").split(",")) {
+        for (const part of (config.mongod.bindIp ?? "").split(",")) {
             const host = part.trim();
             if (host && host !== "0.0.0.0" && host !== "::") out.add(host);
         }

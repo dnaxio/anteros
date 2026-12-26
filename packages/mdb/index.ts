@@ -11,7 +11,9 @@ export { MdbError } from "./lib/errors";
 export { MONGO_SERIES, SUPPORTED_SERIES, EDITIONS, parseEdition, parseMongoVersion } from "./lib/versions";
 export type { MongoVersion, MongoEdition, MongoSeries } from "./lib/versions";
 export {
+    CONFIG_ALIASES,
     CONFIG_KEYS,
+    canonicalKey,
     DESTINATION_KEYS,
     DESTINATION_PREFIX,
     DESTINATION_TYPES,

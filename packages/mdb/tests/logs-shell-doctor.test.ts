@@ -22,7 +22,7 @@ describe("mdb logs — the command", () => {
 
     it("uses the configured log path and rejects a bad line count", () => {
         const config = defaultConfig();
-        config.mongod.logpath = "/srv/logs/mongo.log";
+        config.mongod.logPath = "/srv/logs/mongo.log";
         expect(logsCommand(config)).toContain("'/srv/logs/mongo.log'");
         expect(() => logsCommand(config, { lines: 0 })).toThrow(MdbError);
         expect(() => logsCommand(config, { lines: 1.5 })).toThrow(MdbError);
@@ -79,11 +79,11 @@ describe("mdb shell — the mongosh command", () => {
 
     it("host: 0.0.0.0 → 127.0.0.1, a bind list → the first entry, IPv6 bracketed", () => {
         const config = defaultConfig();
-        config.mongod.bind_ip = "0.0.0.0";
+        config.mongod.bindIp = "0.0.0.0";
         expect(shellHost(config)).toBe("127.0.0.1");
-        config.mongod.bind_ip = "10.0.0.5,127.0.0.1";
+        config.mongod.bindIp = "10.0.0.5,127.0.0.1";
         expect(shellHost(config)).toBe("10.0.0.5");
-        config.mongod.bind_ip = "2001:db8::1";
+        config.mongod.bindIp = "2001:db8::1";
         expect(shellHost(config)).toBe("[2001:db8::1]");
     });
 
@@ -213,7 +213,7 @@ describe("mdb doctor — the checks", () => {
         const commands: string[] = [];
         const config = defaultConfig();
         config.mongod.port = 27018;
-        config.mongod.dbpath = "/data/mongo";
+        config.mongod.dbPath = "/data/mongo";
         await runDoctor(config, {
             platform: DEBIAN,
             exec: async (command) => {

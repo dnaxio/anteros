@@ -32,7 +32,7 @@ describe("mdb config validate — every rule, no sudo", () => {
         config.firewall.enabled = true; // no CIDR
         config.replicaSet.name = "rs0"; // no keyFile, auth.db admin is fine
         config.mongod.logRotate = "reopen";
-        config.mongod.logappend = false;
+        config.mongod.logAppend = false;
         const found = codes(config);
         expect(found).toContain("TLS_CERT_REQUIRED");
         expect(found).toContain("FIREWALL_ALLOW_REQUIRED");
@@ -74,12 +74,12 @@ describe("mdb config validate — every rule, no sudo", () => {
 
     it("[psmdb] features on the mongodb edition → PSMDB_EDITION; a setParameter collision → SETPARAMETER_CONFLICT", () => {
         const config = defaultConfig();
-        config.psmdb.awsIam = true;
+        config.awsIam.enabled = true;
         expect(codes(config)).toContain("PSMDB_EDITION");
 
         const percona = defaultConfig();
         percona.install.edition = "percona";
-        percona.psmdb.awsIam = true;
+        percona.awsIam.enabled = true;
         percona.mongod.setParameter = { authenticationMechanisms: "MONGODB-AWS" };
         expect(codes(percona)).toContain("SETPARAMETER_CONFLICT");
     });

@@ -150,9 +150,9 @@ describe("backup command", () => {
 
     it("connects to 127.0.0.1 when the server binds 0.0.0.0 or a list", () => {
         const config = defaultConfig();
-        config.mongod.bind_ip = "0.0.0.0";
+        config.mongod.bindIp = "0.0.0.0";
         expect(backupUri(config, {})).toBe("mongodb://127.0.0.1:27017");
-        config.mongod.bind_ip = "10.0.0.5,127.0.0.1";
+        config.mongod.bindIp = "10.0.0.5,127.0.0.1";
         expect(backupUri(config, {})).toBe("mongodb://10.0.0.5:27017");
     });
 });
@@ -382,7 +382,6 @@ describe("backup credentials — a dedicated backup user when auth is enabled", 
         const { installPlan } = await import("../lib/install");
         const config = defaultConfig();
         config.auth.enabled = true;
-        config.mongod.authorization = "enabled";
         config.backup.enabled = true;
         config.backup.username = "mdb_backup";
         config.backup.password = "backuppass";
@@ -419,9 +418,9 @@ describe("backup target — an external server via [backup] host / port", () => 
         const { backupTarget } = await import("../lib/backup");
         const config = defaultConfig();
         expect(backupTarget(config)).toEqual({ host: "127.0.0.1", port: 27017, external: false });
-        config.mongod.bind_ip = "0.0.0.0";
+        config.mongod.bindIp = "0.0.0.0";
         expect(backupTarget(config).host).toBe("127.0.0.1");
-        config.mongod.bind_ip = "10.0.0.5";
+        config.mongod.bindIp = "10.0.0.5";
         expect(backupTarget(config).host).toBe("10.0.0.5");
     });
 

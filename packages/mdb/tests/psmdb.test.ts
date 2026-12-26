@@ -23,77 +23,76 @@ function percona() {
     return config;
 }
 
-describe("psmdb — the [psmdb] config section", () => {
+describe("Percona features — their own config sections", () => {
     it("defaults: everything off", () => {
         const config = defaultConfig();
-        expect(config.psmdb).toEqual({
-            storageEngine: "wiredTiger",
-            initialSyncMethod: "logical",
-            inMemorySizeGB: 0,
-            redactClientLogData: false,
-            auditDestination: "",
-            auditFormat: "JSON",
-            auditPath: "",
-            auditFilter: "",
-            profilingMode: "off",
-            slowOpThresholdMs: 100,
-            profilingRateLimit: 0,
-            ldapServers: "",
-            ldapTransportSecurity: "none",
-            ldapQueryUser: "",
-            ldapQueryPassword: "",
-            ldapUserToDNMapping: "",
-            ldapAuthzQueryTemplate: "",
-            kerberosKeytab: "",
-            awsIam: false,
-            awsStsHost: "",
+        expect(config.mongod.storageEngine).toBe("wiredTiger");
+        expect(config.mongod.inMemorySizeGB).toBe(0);
+        expect(config.mongod.redactClientLogData).toBe(false);
+        expect(config.replicaSet.initialSyncMethod).toBe("logical");
+        expect(config.audit).toEqual({ destination: "", format: "JSON", path: "", filter: "" });
+        expect(config.profiling).toEqual({ mode: "off", slowOpThresholdMs: 100, rateLimit: 0 });
+        expect(config.ldap).toEqual({
+            servers: "",
+            transportSecurity: "none",
+            queryUser: "",
+            queryPassword: "",
+            userToDNMapping: "",
+            authzQueryTemplate: "",
         });
+        expect(config.kerberos).toEqual({ keytab: "" });
+        expect(config.awsIam).toEqual({ enabled: false, stsHost: "" });
     });
 
     it("round-trips through JSON", () => {
         const config = percona();
-        config.psmdb.storageEngine = "inMemory";
-        config.psmdb.inMemorySizeGB = 4;
-        config.psmdb.auditDestination = "file";
-        config.psmdb.auditPath = "/var/log/psmdb/audit.json";
-        config.psmdb.auditFilter = '{"users.user":"tim"}';
-        config.psmdb.profilingMode = "all";
-        config.psmdb.profilingRateLimit = 100;
-        config.psmdb.ldapServers = "ldap.example.com:389";
-        config.psmdb.ldapTransportSecurity = "tls";
-        config.psmdb.ldapQueryUser = "cn=admin,dc=x,dc=com";
-        config.psmdb.ldapQueryPassword = "pw";
-        config.psmdb.ldapUserToDNMapping = '[{"match":"(.+)","substitution":"uid={0},dc=x,dc=com"}]';
-        config.psmdb.ldapAuthzQueryTemplate = "dc=x,dc=com??sub?(&(objectClass=groupOfNames)(member={PROVIDED_USER}))";
-        config.psmdb.kerberosKeytab = "/etc/mongodb.keytab";
-        config.psmdb.awsIam = true;
-        config.psmdb.awsStsHost = "sts.example.com";
+        config.mongod.storageEngine = "inMemory";
+        config.mongod.inMemorySizeGB = 4;
+        config.audit.destination = "file";
+        config.audit.path = "/var/log/psmdb/audit.json";
+        config.audit.filter = '{"users.user":"tim"}';
+        config.profiling.mode = "all";
+        config.profiling.rateLimit = 100;
+        config.ldap.servers = "ldap.example.com:389";
+        config.ldap.transportSecurity = "tls";
+        config.ldap.queryUser = "cn=admin,dc=x,dc=com";
+        config.ldap.queryPassword = "pw";
+        config.ldap.userToDNMapping = '[{"match":"(.+)","substitution":"uid={0},dc=x,dc=com"}]';
+        config.ldap.authzQueryTemplate = "dc=x,dc=com??sub?(&(objectClass=groupOfNames)(member={PROVIDED_USER}))";
+        config.kerberos.keytab = "/etc/mongodb.keytab";
+        config.awsIam.enabled = true;
+        config.awsIam.stsHost = "sts.example.com";
 
         const text = formatConfig(config);
         const parsed = JSON.parse(text);
-        expect(parsed.psmdb.storageEngine).toBe("inMemory");
-        expect(parsed.psmdb.auditDestination).toBe("file");
-        expect(parseConfig(text).psmdb).toEqual(config.psmdb);
+        expect(parsed.mongod.storageEngine).toBe("inMemory");
+        expect(parsed.audit.destination).toBe("file");
+        expect(parseConfig(text).audit).toEqual(config.audit);
+        expect(parseConfig(text).ldap).toEqual(config.ldap);
+        expect(parseConfig(text).profiling).toEqual(config.profiling);
+        expect(parseConfig(text).kerberos).toEqual(config.kerberos);
+        expect(parseConfig(text).awsIam).toEqual(config.awsIam);
+        expect(parseConfig(text).mongod.storageEngine).toBe("inMemory");
     });
 
     it("validates: engine, audit destination, profiling mode, rate limit, JSON fields, hosts", () => {
         const config = defaultConfig();
-        expect(() => setConfigValue(config, "psmdb.storageEngine", "rocksdb")).toThrow(/must be one of/);
-        expect(() => setConfigValue(config, "psmdb.auditDestination", "s3")).toThrow(/must be empty or one of/);
-        expect(() => setConfigValue(config, "psmdb.profilingMode", "lazy")).toThrow(/must be one of/);
-        expect(() => setConfigValue(config, "psmdb.profilingRateLimit", "1001")).toThrow(/between 0 and 1000/);
-        expect(() => setConfigValue(config, "psmdb.slowOpThresholdMs", "-1")).toThrow(/between 0 and 1000000/);
-        expect(() => setConfigValue(config, "psmdb.auditFilter", "{not json")).toThrow(/valid JSON/);
-        expect(() => setConfigValue(config, "psmdb.ldapServers", "ldap; rm -rf /")).toThrow(/host\[:port\]/);
-        expect(() => setConfigValue(config, "psmdb.awsStsHost", "sts; id")).toThrow(/host name or IP/);
-        expect(() => setConfigValue(config, "psmdb.ldapTransportSecurity", "ssl")).toThrow(/must be one of/);
+        expect(() => setConfigValue(config, "mongod.storageEngine", "rocksdb")).toThrow(/must be one of/);
+        expect(() => setConfigValue(config, "audit.destination", "s3")).toThrow(/must be empty or one of/);
+        expect(() => setConfigValue(config, "profiling.mode", "lazy")).toThrow(/must be one of/);
+        expect(() => setConfigValue(config, "profiling.rateLimit", "1001")).toThrow(/between 0 and 1000/);
+        expect(() => setConfigValue(config, "profiling.slowOpThresholdMs", "-1")).toThrow(/between 0 and 1000000/);
+        expect(() => setConfigValue(config, "audit.filter", "{not json")).toThrow(/valid JSON/);
+        expect(() => setConfigValue(config, "ldap.servers", "ldap; rm -rf /")).toThrow(/host\[:port\]/);
+        expect(() => setConfigValue(config, "awsIam.stsHost", "sts; id")).toThrow(/host name or IP/);
+        expect(() => setConfigValue(config, "ldap.transportSecurity", "ssl")).toThrow(/must be one of/);
     });
 
     it("lists the enabled features and refuses them on MongoDB Community Edition", () => {
         const config = defaultConfig();
         expect(psmdbFeatures(config)).toEqual([]);
-        config.psmdb.redactClientLogData = true;
-        expect(psmdbFeatures(config)).toEqual(["redactClientLogData"]);
+        config.mongod.redactClientLogData = true;
+        expect(psmdbFeatures(config)).toEqual(["mongod.redactClientLogData"]);
         try {
             mongodConf(config);
             throw new Error("should have thrown");
@@ -107,29 +106,29 @@ describe("psmdb — the [psmdb] config section", () => {
 describe("psmdb — mongod.conf fragments", () => {
     it("Percona Memory Engine: storage.engine inMemory + inMemorySizeGB", () => {
         const config = percona();
-        config.psmdb.storageEngine = "inMemory";
-        config.psmdb.inMemorySizeGB = 2;
+        config.mongod.storageEngine = "inMemory";
+        config.mongod.inMemorySizeGB = 2;
         const yaml = mongodConf(config);
         expect(yaml).toContain("  engine: inMemory");
         expect(yaml).toContain("  inMemory:");
         expect(yaml).toContain("      inMemorySizeGB: 2");
 
-        config.psmdb.inMemorySizeGB = 0;
+        config.mongod.inMemorySizeGB = 0;
         expect(psmdbDoc(config).storage).toEqual({ engine: "inMemory" });
     });
 
     it("log redaction: security.redactClientLogData", () => {
         const config = percona();
-        config.psmdb.redactClientLogData = true;
+        config.mongod.redactClientLogData = true;
         expect(mongodConf(config)).toContain("  redactClientLogData: true");
     });
 
     it("auditing: auditLog.destination / format / path / filter", () => {
         const config = percona();
-        config.psmdb.auditDestination = "file";
-        config.psmdb.auditPath = "/var/log/psmdb/audit.json";
-        config.psmdb.auditFormat = "JSON";
-        config.psmdb.auditFilter = '{"users.user":"tim"}';
+        config.audit.destination = "file";
+        config.audit.path = "/var/log/psmdb/audit.json";
+        config.audit.format = "JSON";
+        config.audit.filter = '{"users.user":"tim"}';
         const doc = psmdbDoc(config);
         expect(doc.auditLog).toEqual({
             destination: "file",
@@ -141,45 +140,45 @@ describe("psmdb — mongod.conf fragments", () => {
         expect(mongodConf(config)).toContain("  destination: file");
 
         const syslog = percona();
-        syslog.psmdb.auditDestination = "syslog";
+        syslog.audit.destination = "syslog";
         expect(psmdbDoc(syslog).auditLog).toEqual({ destination: "syslog" });
     });
 
     it("auditing to a file needs a path; BSON cannot carry a filter", () => {
         const config = percona();
-        config.psmdb.auditDestination = "file";
-        expect(() => psmdbDoc(config)).toThrow(/auditPath/);
+        config.audit.destination = "file";
+        expect(() => psmdbDoc(config)).toThrow(/audit\.path/);
 
-        config.psmdb.auditPath = "/var/log/psmdb/audit.bson";
-        config.psmdb.auditFormat = "BSON";
-        config.psmdb.auditFilter = '{"users.user":"tim"}';
+        config.audit.path = "/var/log/psmdb/audit.bson";
+        config.audit.format = "BSON";
+        config.audit.filter = '{"users.user":"tim"}';
         expect(() => psmdbDoc(config)).toThrow(/BSON/);
     });
 
     it("profiler: mode + slowOpThresholdMs + rateLimit (rate limit needs mode all)", () => {
         const config = percona();
-        config.psmdb.profilingMode = "all";
-        config.psmdb.slowOpThresholdMs = 200;
-        config.psmdb.profilingRateLimit = 100;
+        config.profiling.mode = "all";
+        config.profiling.slowOpThresholdMs = 200;
+        config.profiling.rateLimit = 100;
         expect(psmdbDoc(config).operationProfiling).toEqual({ mode: "all", slowOpThresholdMs: 200, rateLimit: 100 });
         expect(mongodConf(config)).toContain("operationProfiling:");
 
         const slow = percona();
-        slow.psmdb.profilingMode = "slowOp";
+        slow.profiling.mode = "slowOp";
         expect(psmdbDoc(slow).operationProfiling).toEqual({ mode: "slowOp", slowOpThresholdMs: 100 });
 
-        config.psmdb.profilingMode = "slowOp";
-        expect(() => psmdbDoc(config)).toThrow(/profilingMode = "all"/);
+        config.profiling.mode = "slowOp";
+        expect(() => psmdbDoc(config)).toThrow(/profiling\.mode = "all"/);
     });
 
     it("LDAP: security.ldap {servers, transportSecurity, queryUser, queryPassword, userToDNMapping, authz} + PLAIN", () => {
         const config = percona();
-        config.psmdb.ldapServers = "ldap.example.com:389,ldap2.example.com:389";
-        config.psmdb.ldapTransportSecurity = "tls";
-        config.psmdb.ldapQueryUser = "cn=admin,dc=x,dc=com";
-        config.psmdb.ldapQueryPassword = "pw";
-        config.psmdb.ldapUserToDNMapping = '[{"match":"(.+)","substitution":"uid={0},dc=x,dc=com"}]';
-        config.psmdb.ldapAuthzQueryTemplate = "dc=x,dc=com??sub?(&(objectClass=groupOfNames)(member={PROVIDED_USER}))";
+        config.ldap.servers = "ldap.example.com:389,ldap2.example.com:389";
+        config.ldap.transportSecurity = "tls";
+        config.ldap.queryUser = "cn=admin,dc=x,dc=com";
+        config.ldap.queryPassword = "pw";
+        config.ldap.userToDNMapping = '[{"match":"(.+)","substitution":"uid={0},dc=x,dc=com"}]';
+        config.ldap.authzQueryTemplate = "dc=x,dc=com??sub?(&(objectClass=groupOfNames)(member={PROVIDED_USER}))";
 
         const doc = psmdbDoc(config);
         expect(doc.security.ldap).toEqual({
@@ -196,10 +195,10 @@ describe("psmdb — mongod.conf fragments", () => {
 
     it("Kerberos and AWS IAM: GSSAPI / MONGODB-AWS, combined mechanisms, awsStsHost", () => {
         const config = percona();
-        config.psmdb.ldapServers = "ldap.example.com";
-        config.psmdb.kerberosKeytab = "/etc/mongodb.keytab";
-        config.psmdb.awsIam = true;
-        config.psmdb.awsStsHost = "sts.example.com";
+        config.ldap.servers = "ldap.example.com";
+        config.kerberos.keytab = "/etc/mongodb.keytab";
+        config.awsIam.enabled = true;
+        config.awsIam.stsHost = "sts.example.com";
         expect(authMechanisms(config)).toEqual(["PLAIN", "GSSAPI", "MONGODB-AWS"]);
         expect(psmdbDoc(config).setParameter).toEqual({
             authenticationMechanisms: "PLAIN,GSSAPI,MONGODB-AWS",
@@ -211,9 +210,9 @@ describe("psmdb — mongod.conf fragments", () => {
 describe("psmdb — install plan", () => {
     it("audit directory and Kerberos env steps come before the mongod.conf", () => {
         const config = percona();
-        config.psmdb.auditDestination = "file";
-        config.psmdb.auditPath = "/var/log/psmdb/audit.json";
-        config.psmdb.kerberosKeytab = "/etc/mongodb.keytab";
+        config.audit.destination = "file";
+        config.audit.path = "/var/log/psmdb/audit.json";
+        config.kerberos.keytab = "/etc/mongodb.keytab";
 
         const steps = psmdbSteps(config);
         expect(steps.map((s) => s.id)).toEqual(["psmdb-audit-dir", "psmdb-kerberos-keytab"]);
@@ -230,7 +229,7 @@ describe("psmdb — install plan", () => {
 
     it("refuses [psmdb] features on the mongodb edition at plan time", () => {
         const config = defaultConfig();
-        config.psmdb.awsIam = true;
+        config.awsIam.enabled = true;
         try {
             installPlan({ platform: DEBIAN, version: parseMongoVersion("8"), config });
             throw new Error("should have thrown");

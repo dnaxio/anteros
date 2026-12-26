@@ -15,19 +15,22 @@ import { parseBackupSchedule, parseBackupTime } from "./backup";
  * ```jsonc
  * {
  *   "$schema": "./mdb.schema.json",
- *   "install":    { "edition": "mongodb", "version": "8.0", "pin": false, "shell": true, "tools": true },
+ *   "install":    { "edition": "mongodb", "version": "8.0", "aptHold": false, "shell": true, "tools": true },
  *   "service":    { "name": "mongod", "enabled": true, "restart": "on-failure" },
- *   "mongod":     { "port": 27017, "bind_ip": "127.0.0.1", "dbpath": "/var/lib/mongodb", …
- *                   "setParameter": { "storage.oplogSizeMB": 10240 } },   // free table, one key per server parameter
+ *   "mongod":     { "port": 27017, "bindIp": "127.0.0.1", "dbPath": "/var/lib/mongodb", …,
+ *                   "storageEngine": "wiredTiger", "setParameter": { "storage.oplogSizeMB": 10240 } },
  *   "auth":       { "enabled": false, "db": "admin", "username": "mdb_admin", "password": "" },
  *   "tls":        { "mode": "disabled", "certificateKeyFile": "", "caFile": "" },
  *   "firewall":   { "enabled": false, "allow": [] },
  *   "encryption": { "enabled": false, "type": "keyfile", … },            // Percona only
  *   "replicaSet": { "name": "", "keyFile": "", "members": [] },
- *   "backup":     { "enabled": false, "schedule": "weekly:sun", "time": "03:00", "directory": "/var/backups/mdb",
- *                   "keep": 5, "compress": true, "hot": false, "host": "", "port": 0, … },
+ *   "audit":      { "destination": "", "format": "JSON", "path": "", "filter": "" },   // Percona only
+ *   "profiling":  { "mode": "off", "slowOpThresholdMs": 100, "rateLimit": 0 },         // Percona only
+ *   "ldap":       { "servers": "", "transportSecurity": "none", … },                   // Percona only
+ *   "kerberos":   { "keytab": "" },                                                    // Percona only
+ *   "awsIam":     { "enabled": false, "stsHost": "" },                                 // Percona only
+ *   "backup":     { "enabled": false, "schedule": "weekly:sun", "time": "03:00", … },
  *   "state":      { "path": "" },                                        // DuckDB journal
- *   "psmdb":      { "storageEngine": "wiredTiger", "auditDestination": "", … },   // Percona only
  *   "deploy":     { "hosts": [], "user": "", "port": 22, … }
  * }
  * ```
@@ -60,19 +63,23 @@ export type DestinationConfig = {
 };
 
 export type MdbConfig = {
-    install: { edition: MongoEdition; version: string; pin: boolean; shell: boolean; tools: boolean };
+    install: { edition: MongoEdition; version: string; aptHold: boolean; shell: boolean; tools: boolean };
     service: { name: string; enabled: boolean; restart: "no" | "on-failure" | "always" };
     mongod: {
         port: number;
-        bind_ip: string;
-        dbpath: string;
-        logpath: string;
-        logappend: boolean;
+        bindIp: string;
+        dbPath: string;
+        logPath: string;
+        logAppend: boolean;
         logRotate: "rename" | "reopen";
         journal: boolean;
         wiredTigerCacheSizeGB: number;
         maxIncomingConnections: number;
-        authorization: "disabled" | "enabled";
+        /** Percona: `inMemory` = Percona Memory Engine (default `wiredTiger`). */
+        storageEngine: "wiredTiger" | "inMemory";
+        inMemorySizeGB: number;
+        /** Percona: hide client data in the log (`security.redactClientLogData`). */
+        redactClientLogData: boolean;
         /** Free table → `setParameter` in mongod.conf (one key per server parameter). */
         setParameter: Record<string, unknown>;
     };
@@ -103,7 +110,24 @@ export type MdbConfig = {
         vaultTokenFile: string;
         vaultSecret: string;
     };
-    replicaSet: { name: string; keyFile: string; members: string[] };
+    replicaSet: { name: string; keyFile: string; members: string[]; initialSyncMethod: "logical" | "fileCopyBased" };
+    /** Percona: audit log (`auditLog` block). `destination: ""` = off. */
+    audit: { destination: "" | "console" | "file" | "syslog"; format: "JSON" | "BSON"; path: string; filter: string };
+    /** Percona: slow-query profiler (`operationProfiling` block). `mode: "off"` = off. */
+    profiling: { mode: "off" | "slowOp" | "all"; slowOpThresholdMs: number; rateLimit: number };
+    /** Percona: LDAP authentication (and authorization). `servers: ""` = off. */
+    ldap: {
+        servers: string;
+        transportSecurity: "none" | "tls";
+        queryUser: string;
+        queryPassword: string;
+        userToDNMapping: string;
+        authzQueryTemplate: string;
+    };
+    /** Percona: Kerberos (GSSAPI). `keytab: ""` = off. */
+    kerberos: { keytab: string };
+    /** Percona: AWS IAM authentication (MONGODB-AWS). */
+    awsIam: { enabled: boolean; stsHost: string };
     backup: {
         enabled: boolean;
         schedule: string;
@@ -121,28 +145,6 @@ export type MdbConfig = {
         destination: DestinationConfig[];
     };
     state: { path: string };
-    psmdb: {
-        storageEngine: "wiredTiger" | "inMemory";
-        initialSyncMethod: "logical" | "fileCopyBased";
-        inMemorySizeGB: number;
-        redactClientLogData: boolean;
-        auditDestination: "" | "console" | "file" | "syslog";
-        auditFormat: "JSON" | "BSON";
-        auditPath: string;
-        auditFilter: string;
-        profilingMode: "off" | "slowOp" | "all";
-        slowOpThresholdMs: number;
-        profilingRateLimit: number;
-        ldapServers: string;
-        ldapTransportSecurity: "none" | "tls";
-        ldapQueryUser: string;
-        ldapQueryPassword: string;
-        ldapUserToDNMapping: string;
-        ldapAuthzQueryTemplate: string;
-        kerberosKeytab: string;
-        awsIam: boolean;
-        awsStsHost: string;
-    };
     deploy: {
         hosts: string[];
         user: string;
@@ -161,7 +163,6 @@ export type MdbConfig = {
 
 const TLS_MODES = ["disabled", "allowTLS", "preferTLS", "requireTLS"] as const;
 const RESTART_MODES = ["no", "on-failure", "always"] as const;
-const AUTHORIZATION_MODES = ["disabled", "enabled"] as const;
 const LOG_ROTATE_MODES = ["rename", "reopen"] as const;
 const INITIAL_SYNC_METHODS = ["logical", "fileCopyBased"] as const;
 const TLS_GENERATE_MODES = ["manual", "auto"] as const;
@@ -241,22 +242,24 @@ export function coerceSetParameterCli(raw: unknown): unknown {
 export const CONFIG_KEYS = {
     "install.edition": "edition",
     "install.version": "version",
-    "install.pin": "boolean",
+    "install.aptHold": "boolean",
     "install.shell": "boolean",
     "install.tools": "boolean",
     "service.name": "string",
     "service.enabled": "boolean",
     "service.restart": `enum:${RESTART_MODES.join("|")}`,
     "mongod.port": "port",
-    "mongod.bind_ip": "string",
-    "mongod.dbpath": "string",
-    "mongod.logpath": "string",
-    "mongod.logappend": "boolean",
+    "mongod.bindIp": "string",
+    "mongod.dbPath": "string",
+    "mongod.logPath": "string",
+    "mongod.logAppend": "boolean",
     "mongod.logRotate": `enum:${LOG_ROTATE_MODES.join("|")}`,
     "mongod.journal": "boolean",
     "mongod.wiredTigerCacheSizeGB": "number",
     "mongod.maxIncomingConnections": "integer",
-    "mongod.authorization": `enum:${AUTHORIZATION_MODES.join("|")}`,
+    "mongod.storageEngine": `enum:${STORAGE_ENGINES.join("|")}`,
+    "mongod.inMemorySizeGB": "number",
+    "mongod.redactClientLogData": "boolean",
     "auth.enabled": "boolean",
     "auth.db": "string",
     "auth.username": "string",
@@ -284,6 +287,23 @@ export const CONFIG_KEYS = {
     "replicaSet.name": "rsname",
     "replicaSet.keyFile": "optionalpath",
     "replicaSet.members": "memberlist",
+    "replicaSet.initialSyncMethod": `enum:${INITIAL_SYNC_METHODS.join("|")}`,
+    "audit.destination": `optenum:${AUDIT_DESTINATIONS.join("|")}`,
+    "audit.format": `enum:${AUDIT_FORMATS.join("|")}`,
+    "audit.path": "optionalpath",
+    "audit.filter": "json",
+    "profiling.mode": `enum:${PROFILING_MODES.join("|")}`,
+    "profiling.slowOpThresholdMs": "integer0",
+    "profiling.rateLimit": "ratelimit",
+    "ldap.servers": "hostlist",
+    "ldap.transportSecurity": `enum:${LDAP_TRANSPORT.join("|")}`,
+    "ldap.queryUser": "string",
+    "ldap.queryPassword": "string",
+    "ldap.userToDNMapping": "json",
+    "ldap.authzQueryTemplate": "string",
+    "kerberos.keytab": "optionalpath",
+    "awsIam.enabled": "boolean",
+    "awsIam.stsHost": "host",
     "backup.enabled": "boolean",
     "backup.schedule": "schedule",
     "backup.time": "time",
@@ -297,26 +317,6 @@ export const CONFIG_KEYS = {
     "backup.password": "string",
     "backup.authDb": "string",
     "state.path": "optionalpath",
-    "psmdb.storageEngine": `enum:${STORAGE_ENGINES.join("|")}`,
-    "psmdb.initialSyncMethod": `enum:${INITIAL_SYNC_METHODS.join("|")}`,
-    "psmdb.inMemorySizeGB": "number",
-    "psmdb.redactClientLogData": "boolean",
-    "psmdb.auditDestination": `optenum:${AUDIT_DESTINATIONS.join("|")}`,
-    "psmdb.auditFormat": `enum:${AUDIT_FORMATS.join("|")}`,
-    "psmdb.auditPath": "optionalpath",
-    "psmdb.auditFilter": "json",
-    "psmdb.profilingMode": `enum:${PROFILING_MODES.join("|")}`,
-    "psmdb.slowOpThresholdMs": "integer0",
-    "psmdb.profilingRateLimit": "ratelimit",
-    "psmdb.ldapServers": "hostlist",
-    "psmdb.ldapTransportSecurity": `enum:${LDAP_TRANSPORT.join("|")}`,
-    "psmdb.ldapQueryUser": "string",
-    "psmdb.ldapQueryPassword": "string",
-    "psmdb.ldapUserToDNMapping": "json",
-    "psmdb.ldapAuthzQueryTemplate": "string",
-    "psmdb.kerberosKeytab": "optionalpath",
-    "psmdb.awsIam": "boolean",
-    "psmdb.awsStsHost": "host",
     "deploy.hosts": "sshhosts",
     "deploy.user": "sshuser",
     "deploy.port": "port",
@@ -330,6 +330,46 @@ export const CONFIG_KEYS = {
 } as const;
 
 export type ConfigKey = keyof typeof CONFIG_KEYS;
+
+/**
+ * Old key names, still **read** from an existing config (never written back) —
+ * the config was unified: mongod.conf's own spelling (`bindIp`, `dbPath`,
+ * `logPath`, `logAppend`), `install.aptHold` → `install.aptHold`, and the `psmdb`
+ * section split into one section per capability. `mongod.authorization` is
+ * handled apart: it is now derived from `auth.enabled`.
+ */
+export const CONFIG_ALIASES: Record<string, string> = {
+    "mongod.bind_ip": "mongod.bindIp",
+    "mongod.dbpath": "mongod.dbPath",
+    "mongod.logpath": "mongod.logPath",
+    "mongod.logappend": "mongod.logAppend",
+    "install.pin": "install.aptHold",
+    "psmdb.storageEngine": "mongod.storageEngine",
+    "psmdb.inMemorySizeGB": "mongod.inMemorySizeGB",
+    "psmdb.redactClientLogData": "mongod.redactClientLogData",
+    "psmdb.initialSyncMethod": "replicaSet.initialSyncMethod",
+    "psmdb.auditDestination": "audit.destination",
+    "psmdb.auditFormat": "audit.format",
+    "psmdb.auditPath": "audit.path",
+    "psmdb.auditFilter": "audit.filter",
+    "psmdb.profilingMode": "profiling.mode",
+    "psmdb.slowOpThresholdMs": "profiling.slowOpThresholdMs",
+    "psmdb.profilingRateLimit": "profiling.rateLimit",
+    "psmdb.ldapServers": "ldap.servers",
+    "psmdb.ldapTransportSecurity": "ldap.transportSecurity",
+    "psmdb.ldapQueryUser": "ldap.queryUser",
+    "psmdb.ldapQueryPassword": "ldap.queryPassword",
+    "psmdb.ldapUserToDNMapping": "ldap.userToDNMapping",
+    "psmdb.ldapAuthzQueryTemplate": "ldap.authzQueryTemplate",
+    "psmdb.kerberosKeytab": "kerberos.keytab",
+    "psmdb.awsIam": "awsIam.enabled",
+    "psmdb.awsStsHost": "awsIam.stsHost",
+};
+
+/** A key as written in an old config → the key it means today. */
+export function canonicalKey(key: string): string {
+    return key in CONFIG_KEYS ? key : (CONFIG_ALIASES[key] ?? key);
+}
 
 /**
  * The fields of one `backup.destination` element — `backup.destination` is an
@@ -449,19 +489,21 @@ export function configFormatOf(text: string): "json" | "toml" {
 
 export function defaultConfig(): MdbConfig {
     return {
-        install: { edition: "mongodb", version: MONGO_SERIES, pin: false, shell: true, tools: true },
+        install: { edition: "mongodb", version: MONGO_SERIES, aptHold: false, shell: true, tools: true },
         service: { name: "mongod", enabled: true, restart: "on-failure" },
         mongod: {
             port: 27017,
-            bind_ip: "127.0.0.1",
-            dbpath: "/var/lib/mongodb",
-            logpath: "/var/log/mongodb/mongod.log",
-            logappend: true,
+            bindIp: "127.0.0.1",
+            dbPath: "/var/lib/mongodb",
+            logPath: "/var/log/mongodb/mongod.log",
+            logAppend: true,
             logRotate: "rename",
             journal: true,
             wiredTigerCacheSizeGB: 0,
             maxIncomingConnections: 65536,
-            authorization: "disabled",
+            storageEngine: "wiredTiger",
+            inMemorySizeGB: 0,
+            redactClientLogData: false,
             setParameter: {},
         },
         auth: { enabled: false, db: "admin", username: "mdb_admin", password: "" },
@@ -488,7 +530,19 @@ export function defaultConfig(): MdbConfig {
             vaultTokenFile: "",
             vaultSecret: "",
         },
-        replicaSet: { name: "", keyFile: "", members: [] },
+        replicaSet: { name: "", keyFile: "", members: [], initialSyncMethod: "logical" },
+        audit: { destination: "", format: "JSON", path: "", filter: "" },
+        profiling: { mode: "off", slowOpThresholdMs: 100, rateLimit: 0 },
+        ldap: {
+            servers: "",
+            transportSecurity: "none",
+            queryUser: "",
+            queryPassword: "",
+            userToDNMapping: "",
+            authzQueryTemplate: "",
+        },
+        kerberos: { keytab: "" },
+        awsIam: { enabled: false, stsHost: "" },
         backup: {
             enabled: false,
             schedule: "weekly:sun",
@@ -505,28 +559,6 @@ export function defaultConfig(): MdbConfig {
             destination: [],
         },
         state: { path: "" },
-        psmdb: {
-            storageEngine: "wiredTiger",
-            initialSyncMethod: "logical",
-            inMemorySizeGB: 0,
-            redactClientLogData: false,
-            auditDestination: "",
-            auditFormat: "JSON",
-            auditPath: "",
-            auditFilter: "",
-            profilingMode: "off",
-            slowOpThresholdMs: 100,
-            profilingRateLimit: 0,
-            ldapServers: "",
-            ldapTransportSecurity: "none",
-            ldapQueryUser: "",
-            ldapQueryPassword: "",
-            ldapUserToDNMapping: "",
-            ldapAuthzQueryTemplate: "",
-            kerberosKeytab: "",
-            awsIam: false,
-            awsStsHost: "",
-        },
         deploy: {
             hosts: [],
             user: "",
@@ -672,7 +704,8 @@ export function parseConfig(text: string): MdbConfig {
     for (const [section, values] of Object.entries(raw ?? {})) {
         // "$schema" is the editor hint, not a section
         if (section === "$schema") continue;
-        if (!(section in config)) {
+        // `psmdb` was split per capability — still read, mapped key by key below
+        if (!(section in config) && section !== "psmdb") {
             throw new MdbError(`Unknown config section '${section}' — known: ${Object.keys(config).join(", ")}`, "CONFIG_UNKNOWN_KEY");
         }
         if (!isPlain(values)) {
@@ -694,15 +727,25 @@ export function parseConfig(text: string): MdbConfig {
                 }
                 continue;
             }
-            const path = `${section}.${key}`;
+            const written = `${section}.${key}`;
+            // `mongod.authorization` is derived now — handled once the whole file is read
+            if (written === "mongod.authorization") continue;
+            const path = canonicalKey(written);
             if (!(path in CONFIG_KEYS)) {
                 throw new MdbError(
-                    `Unknown config key '${path}' — known: ${Object.keys(CONFIG_KEYS).join(", ")}`,
+                    `Unknown config key '${written}' — known: ${Object.keys(CONFIG_KEYS).join(", ")}`,
                     "CONFIG_UNKNOWN_KEY",
                 );
             }
             setConfigValue(config, path as ConfigKey, value);
         }
+    }
+
+    // legacy: `mongod.authorization` was the access-control switch before it became
+    // derived from `auth.enabled` — `enabled` there meant "there is an admin user"
+    const legacyAuthorization = isPlain(raw?.mongod) ? (raw.mongod as any).authorization : undefined;
+    if (legacyAuthorization !== undefined && !(isPlain(raw?.auth) && (raw.auth as any).enabled !== undefined)) {
+        if (String(legacyAuthorization) === "enabled") config.auth.enabled = true;
     }
 
     return config;
@@ -715,32 +758,43 @@ export function formatConfig(config: MdbConfig): string {
         install: {
             edition: config.install.edition,
             version: config.install.version,
-            pin: config.install.pin,
+            aptHold: config.install.aptHold,
             shell: config.install.shell,
             tools: config.install.tools,
         },
         service: { name: config.service.name, enabled: config.service.enabled, restart: config.service.restart },
         mongod: {
             port: config.mongod.port,
-            bind_ip: config.mongod.bind_ip,
-            dbpath: config.mongod.dbpath,
-            logpath: config.mongod.logpath,
-            logappend: config.mongod.logappend,
+            bindIp: config.mongod.bindIp,
+            dbPath: config.mongod.dbPath,
+            logPath: config.mongod.logPath,
+            logAppend: config.mongod.logAppend,
             logRotate: config.mongod.logRotate,
             journal: config.mongod.journal,
             wiredTigerCacheSizeGB: config.mongod.wiredTigerCacheSizeGB,
             maxIncomingConnections: config.mongod.maxIncomingConnections,
-            authorization: config.mongod.authorization,
+            storageEngine: config.mongod.storageEngine,
+            inMemorySizeGB: config.mongod.inMemorySizeGB,
+            redactClientLogData: config.mongod.redactClientLogData,
             ...(Object.keys(config.mongod.setParameter).length ? { setParameter: config.mongod.setParameter } : {}),
         },
         auth: { ...config.auth },
         tls: { ...config.tls },
         firewall: { enabled: config.firewall.enabled, allow: [...config.firewall.allow] },
         encryption: { ...config.encryption },
-        replicaSet: { name: config.replicaSet.name, keyFile: config.replicaSet.keyFile, members: [...config.replicaSet.members] },
+        replicaSet: {
+            name: config.replicaSet.name,
+            keyFile: config.replicaSet.keyFile,
+            members: [...config.replicaSet.members],
+            initialSyncMethod: config.replicaSet.initialSyncMethod,
+        },
+        audit: { ...config.audit },
+        profiling: { ...config.profiling },
+        ldap: { ...config.ldap },
+        kerberos: { ...config.kerberos },
+        awsIam: { ...config.awsIam },
         backup: { ...config.backup, destination: config.backup.destination.map((d) => ({ ...d })) },
         state: { ...config.state },
-        psmdb: { ...config.psmdb },
         deploy: { ...config.deploy, hosts: [...config.deploy.hosts] },
     };
     return `${JSON.stringify(doc, null, 2)}\n`;
@@ -776,7 +830,8 @@ export async function writeConfig(config: MdbConfig, path?: string): Promise<str
 
 /** Read one dotted key (`mongod.port`). */
 export function getConfigValue(config: MdbConfig, key: string): unknown {
-    const text = String(key);
+    // an old key name still answers (`mongod.bindIp` → `mongod.bindIp`)
+    const text = canonicalKey(String(key));
     if (text === "backup.destination") return config.backup.destination.map((d) => ({ ...d }));
     if (text.startsWith(DESTINATION_PREFIX)) {
         const parsed = parseDestinationPath(text);
@@ -802,7 +857,7 @@ export function getConfigValue(config: MdbConfig, key: string): unknown {
         return config.mongod.setParameter[name];
     }
     const [section, name] = text.split(".");
-    if (!section || !name || !(key in CONFIG_KEYS)) {
+    if (!section || !name || !(text in CONFIG_KEYS)) {
         throw new MdbError(`Unknown config key '${key}' — known: ${Object.keys(CONFIG_KEYS).join(", ")}`, "CONFIG_UNKNOWN_KEY");
     }
     return (config as any)[section][name];
@@ -1119,7 +1174,8 @@ function applyKind(
 }
 
 export function setConfigValue(config: MdbConfig, key: ConfigKey | string, raw: unknown): MdbConfig {
-    const path = String(key);
+    // an old key name is accepted and lands on the current one (`mongod.bindIp` → `mongod.bindIp`)
+    const path = canonicalKey(String(key));
     if (path.startsWith(SETPARAMETER_PREFIX)) {
         setSetParameterEntry(config.mongod.setParameter, path.slice(SETPARAMETER_PREFIX.length), coerceSetParameterCli(raw));
         return config;
@@ -1155,10 +1211,10 @@ export function setConfigValue(config: MdbConfig, key: ConfigKey | string, raw: 
         applyKind(config, list[parsed.index] as unknown as Record<string, unknown>, parsed.field, path, kinds[parsed.field]!, raw);
         return config;
     }
-    if (!(key in CONFIG_KEYS)) {
+    if (!(path in CONFIG_KEYS)) {
         throw new MdbError(`Unknown config key '${key}' — known: ${Object.keys(CONFIG_KEYS).join(", ")}`, "CONFIG_UNKNOWN_KEY");
     }
-    const [section, name] = key.split(".") as [keyof MdbConfig, string];
-    applyKind(config, config[section] as Record<string, unknown>, name, path, CONFIG_KEYS[key as ConfigKey], raw);
+    const [section, name] = path.split(".") as [keyof MdbConfig, string];
+    applyKind(config, config[section] as Record<string, unknown>, name, path, CONFIG_KEYS[path as ConfigKey], raw);
     return config;
 }

@@ -72,11 +72,11 @@ describe("tls.fipsMode — FIPS mode (Percona)", () => {
     });
 });
 
-/** 04 — File copy based initial sync (psmdb.initialSyncMethod). */
-describe("psmdb.initialSyncMethod — FCBIS (Percona)", () => {
+/** 04 — File copy based initial sync (replicaSet.initialSyncMethod). */
+describe("replicaSet.initialSyncMethod — FCBIS (Percona)", () => {
     it("defaults to logical and writes no setParameter", () => {
         const config = percona();
-        expect(config.psmdb.initialSyncMethod).toBe("logical");
+        expect(config.replicaSet.initialSyncMethod).toBe("logical");
         const conf = mongodConf(config);
         expect(conf).not.toContain("initialSyncMethod");
         expect(psmdbSummary(config)).toEqual([]);
@@ -84,7 +84,7 @@ describe("psmdb.initialSyncMethod — FCBIS (Percona)", () => {
 
     it("fileCopyBased renders setParameter.initialSyncMethod: fileCopyBased", () => {
         const config = percona();
-        setConfigValue(config, "psmdb.initialSyncMethod", "fileCopyBased");
+        setConfigValue(config, "replicaSet.initialSyncMethod", "fileCopyBased");
         const conf = mongodConf(config);
         expect(conf).toContain("setParameter:");
         expect(conf).toContain("initialSyncMethod: fileCopyBased");
@@ -94,7 +94,7 @@ describe("psmdb.initialSyncMethod — FCBIS (Percona)", () => {
     it("refuses anything outside the enum", () => {
         for (const bad of ["filecopy", "FCBIS", "", "logical,fileCopyBased"]) {
             try {
-                setConfigValue(defaultConfig(), "psmdb.initialSyncMethod", bad);
+                setConfigValue(defaultConfig(), "replicaSet.initialSyncMethod", bad);
                 throw new Error(`expected ${JSON.stringify(bad)} to be rejected`);
             } catch (err) {
                 expect(err).toBeInstanceOf(MdbError);
@@ -105,7 +105,7 @@ describe("psmdb.initialSyncMethod — FCBIS (Percona)", () => {
 
     it("is refused on the mongodb edition — PSMDB_EDITION", () => {
         const config = defaultConfig();
-        config.psmdb.initialSyncMethod = "fileCopyBased";
+        config.replicaSet.initialSyncMethod = "fileCopyBased";
         try {
             mongodConf(config);
             throw new Error("expected FCBIS on mongodb edition to be refused");
@@ -118,14 +118,14 @@ describe("psmdb.initialSyncMethod — FCBIS (Percona)", () => {
 
     it("round-trips through JSON and keeps the default for a legacy config.toml", () => {
         const config = percona();
-        setConfigValue(config, "psmdb.initialSyncMethod", "fileCopyBased");
-        expect(parseConfig(formatConfig(config)).psmdb.initialSyncMethod).toBe("fileCopyBased");
-        expect(parseConfig(`[psmdb]\nawsIam = false\n`).psmdb.initialSyncMethod).toBe("logical");
+        setConfigValue(config, "replicaSet.initialSyncMethod", "fileCopyBased");
+        expect(parseConfig(formatConfig(config)).replicaSet.initialSyncMethod).toBe("fileCopyBased");
+        expect(parseConfig(`[psmdb]\nawsIam = false\n`).replicaSet.initialSyncMethod).toBe("logical");
     });
 
     it("does not collide with an explicit mongod.setParameter.initialSyncMethod", () => {
         const config = percona();
-        config.psmdb.initialSyncMethod = "fileCopyBased";
+        config.replicaSet.initialSyncMethod = "fileCopyBased";
         config.mongod.setParameter = { initialSyncMethod: "logical" };
         try {
             mongodConf(config);

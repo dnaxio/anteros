@@ -17,20 +17,21 @@ export const MONGOD_CONF_PATH = "/etc/mongod.conf";
 /**
  * The `mongod.conf` document for a config.
  *
- * `authorization` overrides `mongod.authorization` — an auth-enabled install
- * writes a **first** config with `disabled`, creates the admin user, then
- * writes the final config with `enabled` (the standard MongoDB bootstrap).
+ * `security.authorization` is **derived**, never configured: `auth.enabled` (or a
+ * replica set — `security.keyFile` implies it) turns it on. The bootstrap of an
+ * auth-enabled install needs to override it for the first pass: write
+ * `disabled`, create the admin user, then write `enabled` — `options.authorization`.
  *
  * TLS: a `tls.mode` other than `disabled` requires `tls.certificateKeyFile`.
  */
 export function mongodConf(config: MdbConfig, options: { authorization?: "disabled" | "enabled" } = {}): string {
     const { mongod, tls } = config;
-    // security.keyFile implies security.authorization — a replica set always runs with access control
-    const authorization = config.replicaSet.name ? "enabled" : (options.authorization ?? mongod.authorization);
+    // one switch: `auth.enabled` (what mdb manages) — `security.keyFile` of a replica set implies it
+    const authorization = options.authorization ?? (config.replicaSet.name || config.auth.enabled ? "enabled" : "disabled");
 
-    if (mongod.logRotate === "reopen" && !mongod.logappend) {
+    if (mongod.logRotate === "reopen" && !mongod.logAppend) {
         throw new MdbError(
-            "mongod.logRotate is 'reopen' but mongod.logappend is false — reopening the log file needs logAppend: true " +
+            "mongod.logRotate is 'reopen' but mongod.logAppend is false — reopening the log file needs logAppend: true " +
                 "(otherwise mongod truncates it on start)",
             "LOG_ROTATE_APPEND_REQUIRED",
         );
@@ -73,13 +74,13 @@ export function mongodConf(config: MdbConfig, options: { authorization?: "disabl
     const doc: Record<string, any> = {
         systemLog: {
             destination: "file",
-            path: mongod.logpath,
-            logAppend: mongod.logappend,
+            path: mongod.logPath,
+            logAppend: mongod.logAppend,
             // `rename` is MongoDB's own default — only `reopen` changes the file
             ...(mongod.logRotate !== "rename" ? { logRotate: mongod.logRotate } : {}),
         },
         storage: {
-            dbPath: mongod.dbpath,
+            dbPath: mongod.dbPath,
             journal: { enabled: mongod.journal },
             ...(mongod.wiredTigerCacheSizeGB > 0
                 ? { wiredTiger: { engineConfig: { cacheSizeGB: mongod.wiredTigerCacheSizeGB } } }
@@ -87,7 +88,7 @@ export function mongodConf(config: MdbConfig, options: { authorization?: "disabl
         },
         net: {
             port: mongod.port,
-            bindIp: mongod.bind_ip,
+            bindIp: mongod.bindIp,
             maxIncomingConnections: mongod.maxIncomingConnections,
             ...(tls.mode !== "disabled"
                 ? {
@@ -114,7 +115,7 @@ export function mongodConf(config: MdbConfig, options: { authorization?: "disabl
         doc.replication = { replSetName: config.replicaSet.name };
     }
 
-    // Percona Server for MongoDB features — [psmdb]
+    // Percona Server for MongoDB features — audit, profiling, ldap, kerberos, awsIam, in-memory engine
     assertPsmdbEdition(config);
     const percona = psmdbDoc(config);
     if (percona.storage) Object.assign(doc.storage, percona.storage);
@@ -123,14 +124,14 @@ export function mongodConf(config: MdbConfig, options: { authorization?: "disabl
     if (percona.operationProfiling) doc.operationProfiling = percona.operationProfiling;
     if (percona.setParameter) doc.setParameter = percona.setParameter;
 
-    // [mongod.setParameter] — the free table, merged on top of what [psmdb] already wrote
+    // [mongod.setParameter] — the free table, merged on top of what the auth features already wrote
     const custom = config.mongod.setParameter ?? {};
     if (Object.keys(custom).length) {
         const merged: Record<string, any> = { ...(doc.setParameter ?? {}) };
         for (const [name, value] of Object.entries(custom)) {
             if (name in merged) {
                 throw new MdbError(
-                    `setParameter '${name}' is already set by [psmdb] — remove it from [mongod.setParameter] or turn the feature off`,
+                    `setParameter '${name}' is already set by an auth feature (ldap / kerberos / awsIam / fileCopyBased) — remove it from [mongod.setParameter] or turn the feature off`,
                     "SETPARAMETER_CONFLICT",
                 );
             }

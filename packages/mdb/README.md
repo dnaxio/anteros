@@ -117,6 +117,22 @@ The config file is resolved in this order:
 
 `mdb.schema.json` sits next to the file. A legacy `config.toml` is still read when `config.json` is absent.
 
+**The design rules of the config** — it answers "what do I want on this server", one key per idea:
+
+- **one key per concept, never two** — there is no `mongod.authorization`: `auth.enabled` *is* the
+  access-control switch, and `security.authorization` is derived from it (a replica set always runs with
+  authorization, via `security.keyFile`);
+- **`mongod.*` uses mongod.conf's own spelling** — `bindIp`, `dbPath`, `logPath`, `logAppend`,
+  `maxIncomingConnections`, `wiredTigerCacheSizeGB` — what you read is what gets written;
+- **one section per capability** — `tls`, `encryption`, `audit`, `profiling`, `ldap`, `kerberos`, `awsIam`,
+  `replicaSet`, `backup`, `deploy` — not one `psmdb` grab-bag. The Percona-only ones need
+  `install.edition = "percona"`;
+- **an empty section or an `enabled: false` means off** — the defaults are a bare, safe server.
+
+Old key names are still **read** from an existing config (never written back): `mongod.bind_ip`,
+`mongod.dbpath`, `mongod.logpath`, `mongod.logappend`, `install.pin`, `mongod.authorization` (→ `auth.enabled`)
+and the whole `[psmdb]` section. `mdb config get/set` accept them too and land on the current key.
+
 ```bash
 mdb config init            # ~/.config/mdb/config.json + ~/.config/mdb/mdb.schema.json (global)
 mdb config init ./         # ./config.json + ./mdb.schema.json in the current directory (a project config)
@@ -147,7 +163,7 @@ The block below is **annotated** (`//` comments) for the docs — the file writt
   "install": {
     "edition": "mongodb",          // mongodb (MongoDB Community) | percona (Percona Server for MongoDB)
     "version": "8.0",              // the series: 8.0 or 8.3 (mdb ships the resources of those two)
-    "pin": false,                  // apt-mark hold after install
+    "aptHold": false,              // apt-mark hold after install
     "shell": true,                 // mongosh
     "tools": true                  // mongodump / mongorestore / …
   },
@@ -156,24 +172,26 @@ The block below is **annotated** (`//` comments) for the docs — the file writt
     "enabled": true,               // systemctl enable
     "restart": "on-failure"        // no | on-failure | always
   },
-  "mongod": {
+  "mongod": {                      // the server itself — these names are mongod.conf's own
     "port": 27017,
-    "bind_ip": "127.0.0.1",
-    "dbpath": "/var/lib/mongodb",
-    "logpath": "/var/log/mongodb/mongod.log",
-    "logappend": true,
-    "logRotate": "rename",         // rename | reopen (reopen = external logrotate, needs logappend = true)
+    "bindIp": "127.0.0.1",
+    "dbPath": "/var/lib/mongodb",
+    "logPath": "/var/log/mongodb/mongod.log",
+    "logAppend": true,
+    "logRotate": "rename",         // rename | reopen (reopen = external logrotate, needs logAppend = true)
     "journal": true,
     "wiredTigerCacheSizeGB": 0,    // 0 = MongoDB default (half the RAM - 1 GB)
     "maxIncomingConnections": 65536,
-    "authorization": "disabled",   // disabled | enabled
+    "storageEngine": "wiredTiger", // wiredTiger | inMemory (Percona Memory Engine)
+    "inMemorySizeGB": 0,           // Percona: size of the in-memory engine
+    "redactClientLogData": false,  // Percona: hide client data in the log
     "setParameter": {              // free table — one key per MongoDB server parameter
       "diagnosticDataCollectionEnableSystemMetricsDisks": false,
       "storage.oplogSizeMB": 10240,
       "logComponentVerbosity": { "verbosity": 1 }
     }
   },
-  "auth": {                        // create an admin user on install, then enable authorization
+  "auth": {                        // THE access-control switch: admin user on install + authorization enabled
     "enabled": false,
     "db": "admin",
     "username": "mdb_admin",
@@ -208,7 +226,34 @@ The block below is **annotated** (`//` comments) for the docs — the file writt
   "replicaSet": {
     "name": "",                    // empty = standalone — a name turns this server into a replica set member
     "keyFile": "",                 // shared secret (openssl rand -base64 756) — required when name is set
-    "members": []                  // ["mongo1.example.net:27017", …] — empty = this host:mongod.port
+    "members": [],                 // ["mongo1.example.net:27017", …] — empty = this host:mongod.port
+    "initialSyncMethod": "logical" // logical | fileCopyBased (FCBIS — Percona)
+  },
+  "audit": {                       // Percona: audit log — destination "" = off
+    "destination": "",             // "" | console | file | syslog
+    "format": "JSON",              // JSON | BSON (file destination)
+    "path": "",                    // audit file path (destination = file)
+    "filter": ""                   // JSON audit filter, e.g. '{"users.user":"tim"}'
+  },
+  "profiling": {                   // Percona: slow-query profiler — mode "off" = off
+    "mode": "off",                 // off | slowOp | all
+    "slowOpThresholdMs": 100,
+    "rateLimit": 0                 // 0 = off, 1..1000 (needs mode = all)
+  },
+  "ldap": {                        // Percona: LDAP auth — servers "" = off
+    "servers": "",                 // "ldap.example.net:389" (comma-separated)
+    "transportSecurity": "none",   // none | tls
+    "queryUser": "",
+    "queryPassword": "",
+    "userToDNMapping": "",         // JSON array of {match, substitution}
+    "authzQueryTemplate": ""       // set = LDAP authorization too
+  },
+  "kerberos": {                    // Percona: Kerberos (GSSAPI) — keytab "" = off
+    "keytab": ""
+  },
+  "awsIam": {                      // Percona: MONGODB-AWS authentication
+    "enabled": false,
+    "stsHost": ""
   },
   "backup": {                      // archive backups (mongodump --archive) on a systemd timer
     "enabled": false,
@@ -218,7 +263,7 @@ The block below is **annotated** (`//` comments) for the docs — the file writt
     "keep": 5,                     // how many archives are kept (newest first)
     "compress": true,              // mongodump --gzip
     "hot": false,                  // Percona hot backup (createBackup) instead of mongodump
-    "host": "",                    // target server — empty = this host (mongod.bind_ip / 127.0.0.1)
+    "host": "",                    // target server — empty = this host (mongod.bindIp / 127.0.0.1)
     "port": 0,                     // target port — 0 = mongod.port
     "username": "",                // dedicated backup user (roles backup + restore) — empty = auth.username
     "password": "",                // empty → $MDB_BACKUP_PASSWORD
@@ -270,13 +315,17 @@ and `backup.directory` an absolute path. A missing file means defaults; an unkno
 | --- | --- |
 | `install` | `edition` + `version` (8.0 or 8.3) pick the resources; `pin` → `apt-mark hold`; `shell` / `tools` → install the component packages instead of the metapackage (leaving mongosh / the database tools out) |
 | `service` | `start`/`stop`/`restart`/`status` call `systemctl … <name>`; `enabled: false` → `systemctl start` without `enable` |
-| `mongod` | written into **`/etc/mongod.conf`** (`systemLog`, `storage`, `net`, `security`) — plus the free `mongod.setParameter` object → `setParameter` |
-| `auth` | bootstrap: conf with `authorization: disabled` → start → create the admin user → conf with `enabled` → restart |
+| `mongod` | written into **`/etc/mongod.conf`** (`systemLog`, `storage`, `net`, `security`) — plus the free `mongod.setParameter` object → `setParameter`; `storageEngine` / `redactClientLogData` are Percona |
+| `auth` | **the** access control: bootstrap writes `authorization: disabled` → start → creates the admin user → writes `authorization: enabled` → restarts. `security.authorization` is derived from it (a replica set forces it on) |
 | `tls` | `net.tls` in `mongod.conf` — a mode other than `disabled` requires `certificateKeyFile` |
 | `firewall` | `ufw allow from <cidr> to any port <port> proto tcp` per entry (at least one CIDR required) |
 | `encryption` | **data-at-rest encryption** (Percona only): `security.enableEncryption` + `encryptionKeyFile` (keyfile), `security.kmip {…}` or `security.vault {…}` — the keyfile is created before the conf (`openssl rand -base64 32`, 0600, owned by `mongodb`) |
 | `replicaSet` | `replication.replSetName` in `mongod.conf`, `security.keyFile` (implies authorization), the keyfile created, `rs.initiate({…})`, admin user via the localhost exception |
-| `psmdb` | PSMDB-only features: in-memory engine, log redaction, auditing, profiler rate limit, LDAP auth/authz, Kerberos, AWS IAM — rendered into `mongod.conf` + `setParameter` (needs `install.edition = "percona"`) |
+| `audit` | **audit log** (Percona): `auditLog { destination, format, path, filter }` — `destination: "file"` needs `path` |
+| `profiling` | **slow-query profiler** (Percona): `operationProfiling { mode, slowOpThresholdMs, rateLimit }` |
+| `ldap` | **LDAP authentication** (Percona): `security.ldap { servers, … }` + `authenticationMechanisms PLAIN` |
+| `kerberos` | **Kerberos (GSSAPI)** (Percona): keytab protected, `KRB5_KTNAME` in `/etc/default/mongod` + `authenticationMechanisms GSSAPI` |
+| `awsIam` | **AWS IAM** (Percona): `authenticationMechanisms MONGODB-AWS`, optional `stsHost` |
 | `backup` | **archive backups on a systemd timer**: `mdb-backup.service` + `mdb-backup.timer` (`OnCalendar` from `schedule` + `time`), `mongodump --archive` into `directory`, retention to `keep` archives; `username`/`password`/`authDb` = the dedicated backup user used when auth is enabled; `destination` = **ships each archive off the server** after the dump — `sftp` or `s3` |
 | `state` | where the **DuckDB journal** lives — empty = `$XDG_STATE_HOME/mdb/mdb.duckdb` (`MDB_STATE` also sets it); pin it to a shared path (`/var/lib/mdb/mdb.duckdb`) so root's timer and your user read the same history |
 
@@ -306,7 +355,7 @@ mdb config set replicaSet.keyFile /etc/mongodb/keyfile
 mdb config set replicaSet.members "mongo1.example.net:27017,mongo2.example.net:27017,mongo3.example.net:27017"
 ```
 
-`members` left empty → the set is this host alone: `mongod.bind_ip` (or `127.0.0.1`) + `mongod.port`.
+`members` left empty → the set is this host alone: `mongod.bindIp` (or `127.0.0.1`) + `mongod.port`.
 
 ### Generating the keyfile — `mdb keyfile`
 
@@ -340,7 +389,7 @@ certificate with the right `subjectAltName`, and optionally a client certificate
 comes from the config.
 
 ```bash
-mdb tls generate                       # ~/tls.dir (default /etc/ssl/mongodb), hosts from mongod.bind_ip, CN = hostname
+mdb tls generate                       # ~/tls.dir (default /etc/ssl/mongodb), hosts from mongod.bindIp, CN = hostname
 mdb tls generate --dry-run             # the openssl commands, write nothing
 ```
 
@@ -356,7 +405,7 @@ It writes:
 Then it fills the config: `tls.certificateKeyFile = <dir>/server.pem`, `tls.caFile = <dir>/ca.crt` and, when
 `tls.mode` was `disabled`, `tls.mode = requireTLS` (`--no-apply` leaves the config alone).
 
-The hosts of the `subjectAltName` are derived: `mongod.bind_ip` (`0.0.0.0` / `::` skipped), the `replicaSet`
+The hosts of the `subjectAltName` are derived: `mongod.bindIp` (`0.0.0.0` / `::` skipped), the `replicaSet`
 members' hosts, the hostname, `127.0.0.1` and `localhost` — an IP literal goes in as `IP:`, a name as `DNS:`.
 CN is the hostname. Files are `0600` (keys, `server.pem`) or `0644` (certificates); the directory is written
 directly when this user may, otherwise through `sudo` (owned by `mongodb:mongodb`). An existing `server.pem` is
@@ -385,7 +434,7 @@ On **each of the three servers**, the same `replicaSet` block (same `name`, same
 
 ```bash
 # on mongo1, mongo2, mongo3 — the members must be reachable from each other
-mdb config set mongod.bind_ip "0.0.0.0"          # or the server's own IP — 127.0.0.1 is not reachable from the others
+mdb config set mongod.bindIp "0.0.0.0"          # or the server's own IP — 127.0.0.1 is not reachable from the others
 mdb config set replicaSet.name rs0
 mdb config set replicaSet.keyFile /etc/mongodb/keyfile
 mdb config set replicaSet.members "mongo1.example.net:27017,mongo2.example.net:27017,mongo3.example.net:27017"
@@ -485,74 +534,81 @@ mdb config get mongod.setParameter.storage.oplogSizeMB       # 10240
 - CLI values are coerced: `true`/`false` → boolean, `2048` → number, `{"a":1}` → object, anything else →
   string. Name must match `[A-Za-z][A-Za-z0-9._]*`; the value must be a boolean, a finite number, a string or
   a nested table (an array, `null` or a Date is refused).
-- Rendered under `setParameter:` in `/etc/mongod.conf`, merged with what `psmdb` writes
-  (`authenticationMechanisms`, `awsStsHost`). A key `psmdb` already owns → `SETPARAMETER_CONFLICT` instead of
-  a silent overwrite.
+- Rendered under `setParameter:` in `/etc/mongod.conf`, merged with what the auth features write
+  (`authenticationMechanisms`, `awsStsHost`, `initialSyncMethod`). A key one of them already owns →
+  `SETPARAMETER_CONFLICT` instead of a silent overwrite.
 - No semantic validation: a wrong parameter name is rejected by `mongod` at startup, not by `mdb`.
 
-### PSMDB features — `psmdb`
+### Percona features — one section per capability
 
 Everything the [Percona comparison](https://docs.percona.com/percona-server-for-mongodb/8.0/comparison.html) gives
-Percona Server for MongoDB over MongoDB Community Edition lives in `psmdb`. **All of it needs
+Percona Server for MongoDB over MongoDB Community Edition. **All of it needs
 `install.edition = "percona"`** — enabling a feature on the `mongodb` edition fails with `PSMDB_EDITION`.
+Each capability has its own section; the old `psmdb` section is still read and mapped.
 
 ```jsonc
 {
-  "psmdb": {
+  "mongod": {
     "storageEngine": "wiredTiger",    // wiredTiger | inMemory (Percona Memory Engine)
-    "initialSyncMethod": "logical",   // logical | fileCopyBased (FCBIS — initial sync by file copy)
     "inMemorySizeGB": 0,              // inMemory only (0 = default: 50 % RAM − 1 GB)
+    "redactClientLogData": false      // log redaction — security.redactClientLogData
+  },
+  "replicaSet": { "initialSyncMethod": "logical" },   // logical | fileCopyBased (FCBIS)
 
-    "redactClientLogData": false,     // log redaction — security.redactClientLogData
+  "audit": {                          // audit log — destination "" = off
+    "destination": "",                // "" | console | file | syslog
+    "format": "JSON",                 // JSON | BSON
+    "path": "",                       // required with destination = "file"
+    "filter": ""                      // JSON query, e.g. '{"users.user":"tim"}'
+  },
 
-    "auditDestination": "",           // "" off | console | file | syslog
-    "auditFormat": "JSON",            // JSON | BSON
-    "auditPath": "",                  // required with auditDestination = "file"
-    "auditFilter": "",                // JSON query, e.g. '{"users.user":"tim"}'
-
-    "profilingMode": "off",           // off | slowOp | all
+  "profiling": {                      // slow queries — mode "off" = off
+    "mode": "off",                    // off | slowOp | all
     "slowOpThresholdMs": 100,
-    "profilingRateLimit": 0,          // 0..1000 — sample fast queries (needs profilingMode = "all")
+    "rateLimit": 0                    // 0..1000 — sample fast queries (needs mode = "all")
+  },
 
-    "ldapServers": "",                // "ldap.example.com:389" → LDAP auth, authenticationMechanisms PLAIN
-    "ldapTransportSecurity": "none",  // none | tls
-    "ldapQueryUser": "",
-    "ldapQueryPassword": "",
-    "ldapUserToDNMapping": "",        // JSON array [{match, substitution}]
-    "ldapAuthzQueryTemplate": "",     // LDAP authorization (authz.queryTemplate)
+  "ldap": {                           // LDAP auth — servers "" = off
+    "servers": "",                    // "ldap.example.com:389" → authenticationMechanisms PLAIN
+    "transportSecurity": "none",      // none | tls
+    "queryUser": "",
+    "queryPassword": "",
+    "userToDNMapping": "",            // JSON array [{match, substitution}]
+    "authzQueryTemplate": ""          // set → LDAP authorization too (authz.queryTemplate)
+  },
 
-    "kerberosKeytab": "",             // → KRB5_KTNAME in /etc/default/mongod, authenticationMechanisms GSSAPI
-    "awsIam": false,                  // authenticationMechanisms MONGODB-AWS
-    "awsStsHost": ""                  // optional STS endpoint
-  }
+  "kerberos": { "keytab": "" },       // → KRB5_KTNAME in /etc/default/mongod, authenticationMechanisms GSSAPI
+  "awsIam": { "enabled": false, "stsHost": "" }   // authenticationMechanisms MONGODB-AWS
 }
 ```
 
 ```bash
-mdb config set psmdb.auditDestination file
-mdb config set psmdb.auditPath /var/log/psmdb/audit.json
-mdb config set psmdb.profilingMode all
-mdb config set psmdb.profilingRateLimit 100
-mdb config set psmdb.ldapServers ldap.example.com
-mdb config set psmdb.ldapTransportSecurity tls
-mdb config set psmdb.kerberosKeytab /etc/mongodb.keytab
-mdb config set psmdb.awsIam true
+mdb config set audit.destination file
+mdb config set audit.path /var/log/mongodb/audit.json
+mdb config set profiling.mode all
+mdb config set profiling.rateLimit 100
+mdb config set ldap.servers ldap.example.com
+mdb config set ldap.transportSecurity tls
+mdb config set kerberos.keytab /etc/mongodb.keytab
+mdb config set awsIam.enabled true
+mdb config set mongod.storageEngine inMemory
+mdb config set replicaSet.initialSyncMethod fileCopyBased
 ```
 
-| Feature | Written into `/etc/mongod.conf` | Extra install step |
-| --- | --- | --- |
-| Percona Memory Engine | `storage.engine: inMemory` + `storage.inMemory.engineConfig.inMemorySizeGB` | — |
-| Log redaction | `security.redactClientLogData: true` | — |
-| Auditing | `auditLog: {destination, format, path, filter}` | audit dir owned by `mongodb` (0750) |
-| Profiler rate limit | `operationProfiling: {mode, slowOpThresholdMs, rateLimit}` | — |
-| LDAP | `security.ldap: {servers, transportSecurity, queryUser, queryPassword, userToDNMapping, authz.queryTemplate}` | `authenticationMechanisms: PLAIN` |
-| Kerberos | — | keytab `chown mongodb` `chmod 600`, `KRB5_KTNAME` in `/etc/default/mongod` → `GSSAPI` |
-| AWS IAM | — | `authenticationMechanisms: MONGODB-AWS`, optional `awsStsHost` |
-| File copy based initial sync (FCBIS) | `setParameter.initialSyncMethod: fileCopyBased` | — |
+| Feature | Section | Written into `/etc/mongod.conf` | Extra install step |
+| --- | --- | --- | --- |
+| Percona Memory Engine | `mongod.storageEngine` | `storage.engine: inMemory` + `storage.inMemory.engineConfig.inMemorySizeGB` | — |
+| Log redaction | `mongod.redactClientLogData` | `security.redactClientLogData: true` | — |
+| Auditing | `audit` | `auditLog: {destination, format, path, filter}` | audit dir owned by `mongodb` (0750) |
+| Slow-query profiler | `profiling` | `operationProfiling: {mode, slowOpThresholdMs, rateLimit}` | — |
+| LDAP | `ldap` | `security.ldap: {servers, transportSecurity, queryUser, queryPassword, userToDNMapping, authz.queryTemplate}` | `authenticationMechanisms: PLAIN` |
+| Kerberos | `kerberos` | — | keytab `chown mongodb` `chmod 600`, `KRB5_KTNAME` in `/etc/default/mongod` → `GSSAPI` |
+| AWS IAM | `awsIam` | — | `authenticationMechanisms: MONGODB-AWS`, optional `awsStsHost` |
+| File copy based initial sync (FCBIS) | `replicaSet.initialSyncMethod` | `setParameter.initialSyncMethod: fileCopyBased` | — |
 
 The `setParameter.authenticationMechanisms` is composed from the enabled auth features
-(`PLAIN,GSSAPI,MONGODB-AWS`). Validation: `auditDestination = "file"` needs `auditPath`; BSON cannot carry a
-filter; `profilingRateLimit > 0` needs `profilingMode = "all"` (slow queries are not sampled).
+(`PLAIN,GSSAPI,MONGODB-AWS`). Validation: `audit.destination = "file"` needs `audit.path`; BSON cannot carry a
+filter; `profiling.rateLimit > 0` needs `profiling.mode = "all"` (slow queries are not sampled).
 
 **Hot backup** — `backup.hot = true` replaces `mongodump` by Percona's `createBackup` (physical backup of the
 running server, tar archive `mdb-….tar` in `backup.directory`). PSMDB only; the backup directory is created owned
@@ -564,7 +620,7 @@ mdb config set backup.hot true
 mdb backup                     # mongosh → db.adminCommand({createBackup: 1, archive: "/var/backups/mdb/mdb-….tar"})
 ```
 
-**FCBIS** — `psmdb.initialSyncMethod = "fileCopyBased"` makes a new replica set member receive its data by
+**FCBIS** — `replicaSet.initialSyncMethod = "fileCopyBased"` makes a new replica set member receive its data by
 copying files instead of the logical initial sync (faster on large volumes). Needs WiredTiger on both sides;
 `logical` is the default and writes nothing.
 
@@ -811,7 +867,7 @@ The password does not have to sit in the config file. Where it is read from, in 
 
 ### Backing up a remote server — `host` / `port`
 
-By default the dump/restore targets **this** server (`mongod.bind_ip`, or `127.0.0.1` when it binds `0.0.0.0`) on
+By default the dump/restore targets **this** server (`mongod.bindIp`, or `127.0.0.1` when it binds `0.0.0.0`) on
 `mongod.port`. To back up (or restore into) another server, set `backup.host` and `backup.port`:
 
 ```jsonc
@@ -1002,7 +1058,7 @@ Restore /var/backups/mdb/mdb-2026-12-24_03-00-00.archive.gz into 127.0.0.1:27017
 
 ### Restoring a Percona hot backup — `.tar`
 
-A hot backup (`backup.hot = true` → `createBackup`, see `psmdb`) is a **tar of the data directory**, not a
+A hot backup (`backup.hot = true` → `createBackup`, Percona only) is a **tar of the data directory**, not a
 `mongodump` archive: `mongorestore` cannot read it. `mdb backup restore` detects `.tar` and runs the Percona
 restore procedure instead — file level:
 
@@ -1038,7 +1094,7 @@ mdb logs --journal              # journalctl -u mongod -n 200 --no-pager
 mdb logs --journal --follow     # journalctl -f
 ```
 
-The file is `mongod.logpath` from the config (default `/var/log/mongodb/mongod.log`), the unit is
+The file is `mongod.logPath` from the config (default `/var/log/mongodb/mongod.log`), the unit is
 `service.name`. `--follow` and `--journal` combine freely.
 
 ### Opening a shell — `mdb shell`
@@ -1111,7 +1167,7 @@ doctor: 8 checks — 3 warning(s), no failure
 
 Checks: the OS is a supported Debian/Ubuntu on amd64/arm64, systemd is PID 1, `apt-get` exists, `sudo -n` works
 without a password, the `mongod.port` is free (**or** used by the running `service.name` unit — then ok), free
-space next to `mongod.dbpath` (warning under 1 GiB), the data directory exists (warning — the install creates it),
+space next to `mongod.dbPath` (warning under 1 GiB), the data directory exists (warning — the install creates it),
 `mongosh` is installed (warning — the install installs it). `fail` = a blocker; `warn` = worth knowing.
 Exit code 1 when a check fails.
 
@@ -1281,7 +1337,7 @@ mdb config path                                 # the file + WHY it was picked (
 | Config | write `/etc/mongod.conf` from the JSON config | same |
 | Service | `systemctl daemon-reload && systemctl enable --now mongod` | same |
 
-Extra steps follow the config: `apt-mark hold` (`install.pin`), `ufw allow` (`firewall.enabled`), the
+Extra steps follow the config: `apt-mark hold` (`install.aptHold`), `ufw allow` (`firewall.enabled`), the
 auth bootstrap (`auth.enabled` → write the conf `authorization: disabled`, start, `mongosh` createUser,
 write the conf `authorization: enabled`, restart).
 

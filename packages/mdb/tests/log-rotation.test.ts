@@ -44,7 +44,7 @@ describe("mongod.logRotate — the log rotation strategy", () => {
     it("refuses reopen when logAppend is false — LOG_ROTATE_APPEND_REQUIRED", () => {
         const config = defaultConfig();
         config.mongod.logRotate = "reopen";
-        config.mongod.logappend = false;
+        config.mongod.logAppend = false;
         try {
             mongodConf(config);
             throw new Error("expected reopen + logappend false to be refused");

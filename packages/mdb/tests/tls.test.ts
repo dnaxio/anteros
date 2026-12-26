@@ -44,7 +44,7 @@ describe("mdb tls generate — the simple path", () => {
 
     it("hosts = bind_ip (0.0.0.0 / :: skipped) + replicaSet members + hostname + 127.0.0.1 + localhost", () => {
         const config = defaultConfig();
-        config.mongod.bind_ip = "0.0.0.0";
+        config.mongod.bindIp = "0.0.0.0";
         config.replicaSet.members = ["mongo2.example.net:27017", "[2001:db8::2]:27017"];
         expect(tlsHosts(config, undefined, "mongo1")).toEqual([
             "mongo2.example.net",
@@ -54,7 +54,7 @@ describe("mdb tls generate — the simple path", () => {
             "localhost",
         ]);
 
-        config.mongod.bind_ip = "10.0.0.4,127.0.0.1";
+        config.mongod.bindIp = "10.0.0.4,127.0.0.1";
         expect(tlsHosts(config, undefined, "mongo1")).toContain("10.0.0.4");
 
         // --host (advanced) replaces the derivation

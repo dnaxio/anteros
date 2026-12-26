@@ -96,7 +96,7 @@ describe("rs commands — rs.status / rs.add / rs.remove / rs.stepdown", () => {
 
         // members empty → the implicit member is this host
         config.replicaSet.members = [];
-        config.mongod.bind_ip = "10.0.0.1";
+        config.mongod.bindIp = "10.0.0.1";
         try {
             assertRemovableMember(config, "10.0.0.1:27017");
             throw new Error("expected RS_LAST_MEMBER");

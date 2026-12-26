@@ -116,7 +116,7 @@ describe("mongod.setParameter — rendered into mongod.conf", () => {
     it("merges with what [psmdb] writes (authenticationMechanisms stays)", () => {
         const config = defaultConfig();
         config.install.edition = "percona";
-        config.psmdb.awsIam = true;
+        config.awsIam.enabled = true;
         setConfigValue(config, "mongod.setParameter.storage.oplogSizeMB", 10240);
 
         const yaml = mongodConf(config);
@@ -127,7 +127,7 @@ describe("mongod.setParameter — rendered into mongod.conf", () => {
     it("a key already set by [psmdb] is a conflict, not a silent overwrite", () => {
         const config = defaultConfig();
         config.install.edition = "percona";
-        config.psmdb.awsIam = true;
+        config.awsIam.enabled = true;
         setConfigValue(config, "mongod.setParameter.authenticationMechanisms", "PLAIN");
 
         try {

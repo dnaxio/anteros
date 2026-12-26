@@ -35,7 +35,6 @@ describe("mongod.conf — rendered from the TOML config", () => {
     it("the authorization override wins (bootstrap then final)", () => {
         const config = defaultConfig();
         config.auth.enabled = true;
-        config.mongod.authorization = "enabled";
         expect(mongodConf(config, { authorization: "disabled" })).toContain("  authorization: disabled");
         expect(mongodConf(config)).toContain("  authorization: enabled");
     });
@@ -110,9 +109,9 @@ describe("install plan — config-driven steps", () => {
         expect(ids).toEqual(["prerequisites", "gpg-key", "apt-repo", "apt-update", "install", "mongod-conf", "start"]);
     });
 
-    it("`install.pin` adds apt-mark hold", () => {
+    it("`install.aptHold` adds apt-mark hold", () => {
         const config = defaultConfig();
-        config.install.pin = true;
+        config.install.aptHold = true;
         const plan = installPlan({ platform: DEBIAN, version: parseMongoVersion("8"), config });
         const pin = plan.find((s) => s.id === "pin")!;
         expect(pin.command).toContain("apt-mark hold");
@@ -142,7 +141,6 @@ describe("install plan — config-driven steps", () => {
     it("`auth.enabled` bootstraps: conf disabled → start → admin user → conf enabled → restart", () => {
         const config = defaultConfig();
         config.auth.enabled = true;
-        config.mongod.authorization = "enabled";
         const plan = installPlan({ platform: DEBIAN, version: parseMongoVersion("8"), config });
 
         expect(plan.map((s) => s.id).slice(-5)).toEqual(["mongod-conf", "start", "admin-user", "mongod-conf-auth", "restart"]);

@@ -33,7 +33,7 @@ import { shellQuote } from "./mongodConf";
 import { SECRET_NAMES, deleteSecret, getSecret, listSecrets, setSecret } from "./secrets";
 import { psmdbSummary } from "./psmdb";
 import { configSchema, writeSchema } from "./schema";
-import { PROJECT_CONFIG_FILE, projectConfigPath } from "./config";
+import { PROJECT_CONFIG_FILE, canonicalKey, projectConfigPath } from "./config";
 import {
     ENCRYPTION_KEY_BYTES,
     KEYFILE_BYTES,
@@ -251,7 +251,7 @@ Examples:
 
             console.log(`Installing ${product} ${mongo.label} on ${platform.family} ${platform.codename} (${platform.arch})`);
             await runPlan(plan);
-            console.log(`\n✓ ${product} ${mongo.label} installed — ${connectionString(config.mongod.port, config.mongod.bind_ip)}`);
+            console.log(`\n✓ ${product} ${mongo.label} installed — ${connectionString(config.mongod.port, config.mongod.bindIp)}`);
         });
 
     // ── start / stop / restart ────────────────────────────────────────────
@@ -298,7 +298,7 @@ Examples:
                     JSON.stringify(
                         {
                             service: { name: config.service.name, active, state: state.out.trim() || (active ? "active" : "inactive") },
-                            connection: connectionString(config.mongod.port, config.mongod.bind_ip),
+                            connection: connectionString(config.mongod.port, config.mongod.bindIp),
                             ping,
                         },
                         null,
@@ -310,7 +310,7 @@ Examples:
             }
 
             const code = await runShell(statusCommand(config.service.name));
-            console.log(`\nConnection: ${connectionString(config.mongod.port, config.mongod.bind_ip)}`);
+            console.log(`\nConnection: ${connectionString(config.mongod.port, config.mongod.bindIp)}`);
             let ok = code === 0;
             if (options.ping !== false) {
                 const result = waitSeconds !== undefined
@@ -351,7 +351,7 @@ Examples:
             const plan = uninstallPlan({
                 version: parseMongoVersion(config.install.version, config.install.edition),
                 serviceName: config.service.name,
-                dbpath: config.mongod.dbpath,
+                dbpath: config.mongod.dbPath,
                 edition: config.install.edition,
                 config,
                 purge,
@@ -508,7 +508,7 @@ Examples:
             setConfigValue(cfg, key, value);
             const written = await writeConfig(cfg, path);
             await writeSchema(written);
-            console.log(`✓ ${key} = ${displayValue(getConfigValue(cfg, key))}  (${written})`);
+            console.log(`✓ ${canonicalKey(key)} = ${displayValue(getConfigValue(cfg, key))}  (${written})`);
             if (key === "backup.password" || key === "auth.password") {
                 console.log(`  (${key} is written in plain text in the config — prefer \`mdb secret set ${key} …\`, or the environment)`);
             }
@@ -584,11 +584,11 @@ Examples:
                 const drop = options.drop !== false;
                 if (!options.yes && !options.dryRun) {
                     const effect = hot
-                        ? `Hot backup: ${config.service.name} will be STOPPED, the data directory (${config.mongod.dbpath}) cleaned, the archive extracted, then the service restarted.`
+                        ? `Hot backup: ${config.service.name} will be STOPPED, the data directory (${config.mongod.dbPath}) cleaned, the archive extracted, then the service restarted.`
                         : drop
                           ? "Existing collections present in the archive will be DROPPED, then restored from the archive."
                           : "Documents from the archive will be re-inserted into existing collections (no --drop).";
-                    if (!(await confirm(`Restore ${file} into ${config.mongod.bind_ip}:${config.mongod.port}? ${effect}`))) {
+                    if (!(await confirm(`Restore ${file} into ${config.mongod.bindIp}:${config.mongod.port}? ${effect}`))) {
                         console.log("Aborted.");
                         return;
                     }
@@ -1009,11 +1009,11 @@ Examples:
     tls.command("generate")
         .description(
             "Generate the TLS certificates — one command: directory, hosts, CN and days come from the config " +
-                "(tls.dir, mongod.bind_ip, hostname, tls.days); --host/--cn/--days/--client are the advanced form",
+                "(tls.dir, mongod.bindIp, hostname, tls.days); --host/--cn/--days/--client are the advanced form",
         )
         .option("--config <path>", "path to the JSON config file")
         .option("--dir <dir>", "certificate directory (default: tls.dir, /etc/ssl/mongodb)")
-        .option("--host <hosts>", "comma-separated SAN hosts (default: mongod.bind_ip, 127.0.0.1, localhost, hostname, replicaSet.members)")
+        .option("--host <hosts>", "comma-separated SAN hosts (default: mongod.bindIp, 127.0.0.1, localhost, hostname, replicaSet.members)")
         .option("--cn <name>", "certificate common name (default: this hostname)")
         .option("--days <n>", "validity in days (default: tls.days, 3650)")
         .option("--client", "also generate the client certificate (client.crt / client.key)")

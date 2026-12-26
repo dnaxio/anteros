@@ -24,9 +24,9 @@ export type ShellOptions = {
     port?: number;
 };
 
-/** The host `mdb shell` connects to — `mongod.bind_ip` (0.0.0.0 → 127.0.0.1). */
+/** The host `mdb shell` connects to — `mongod.bindIp` (0.0.0.0 → 127.0.0.1). */
 export function shellHost(config: MdbConfig): string {
-    const first = (config.mongod.bind_ip ?? "").split(",")[0]!.trim();
+    const first = (config.mongod.bindIp ?? "").split(",")[0]!.trim();
     const host = !first || first === "0.0.0.0" || first === "::" ? "127.0.0.1" : first;
     return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
